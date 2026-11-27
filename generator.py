@@ -1478,13 +1478,28 @@ def generate(profile: dict, paper_type: str, update=None) -> str:
 
 
 def _generate_manage(profile: dict, update) -> str:
-    """生成经管类论文"""
+    """生成经管类论文(2026-11-27 引入数值台账)
+
+    此前六章互不知情, 各章自编样本量/均值/系数, 产出「第三章213份、第四章163份」
+    「摘要写中介调节而正文没做」这类结构性矛盾。现改为: 台账先冻结 -> 摘要与每章只准引用
+    台账 -> 段后确定性对账 -> 违规定向返修(只改违规句), 仍冲突则阻断交付。
+    """
+    from ledger import build_ledger, ledger_block, audit_numbers, repair_hint
+    led = build_ledger(profile, "管理", llm_call=call_llm, update=update)
+    profile["_ledger"] = led
     # 1. 摘要
     update("正在生成摘要...", 5)
-    abstract = call_llm(mg_abstract_prompt(profile), max_tokens=600)
+    abstract = call_llm(mg_abstract_prompt(profile) + ledger_block(led, "摘要"), max_tokens=600)
     abstract = clean_text(abstract)
     abstract = re.sub(r'^\*\*摘要\*\*', '', abstract.strip()).strip()
     abstract = re.sub(r'^摘要\s*', '', abstract).strip()
+    _ai = audit_numbers(abstract, led)
+    if _ai:
+        update(f"摘要数字与台账不符({len(_ai)}处), 定向返修...", 6)
+        abstract = clean_text(call_llm(repair_hint(_ai, led), max_tokens=800))
+        _ai2 = audit_numbers(abstract, led)
+        if _ai2:
+            raise RuntimeError(f"摘要数字仍与台账冲突, 阻断交付: {_ai2[:3]}")
 
     # 2. 关键词
     keywords = call_llm(mg_kw_prompt(profile), max_tokens=200).strip()
@@ -1503,13 +1518,25 @@ def _generate_manage(profile: dict, update) -> str:
             _card = build_fact_card(f"摘要\n{abstract}\n" + "\n".join(chapters_content.values()), "管理")
         except Exception as exc:
             raise RuntimeError(f"管理事实卡生成失败: {exc}") from exc
-        prompt = mg_chapter_prompt(name, num, profile) + _card + FIGURES_DECL_RULE
+        prompt = (mg_chapter_prompt(name, num, profile) + _card + FIGURES_DECL_RULE
+                  + ledger_block(led, f"第{num}章"))
         content = _call_llm_checked(prompt, max_tokens=MG_WORD_LIMITS.get(name, 1000) * 2,
                                     label=f"管理·第{num}章{name}")
         content = clean_text(content)
         # 去除章节编号前缀
         content = re.sub(r'^第[一二三四五六\d]+章.*?\n', '', content).strip()
         # 管理类也必须有真实章节检查点；检查异常或未消除冲突均阻断交付。
+        # 台账对账(确定性): 本章数字必须与冻结台账一致, 违规只重写违规句
+        _ci = audit_numbers(content, led)
+        if _ci:
+            update(f"第{num}章数字与台账不符({len(_ci)}处), 定向返修...", min(10 + idx * 12, 80))
+            content = clean_text(_call_llm_checked(
+                repair_hint(_ci, led) + "\n\n待修改正文：\n" + content,
+                max_tokens=MG_WORD_LIMITS.get(name, 1000) * 2,
+                label=f"管理·第{num}章台账返修"))
+            _ci2 = audit_numbers(content, led)
+            if _ci2:
+                raise RuntimeError(f"管理第{num}章台账仍冲突, 阻断交付: {_ci2[:3]}")
         from factcard import checkpoint_chapter
         _errs = checkpoint_chapter("摘要\n" + abstract + "\n" + "\n".join(chapters_content.values()) + "\n" + content, "管理")
         if _errs:
