@@ -356,3 +356,54 @@ def audit_case(text: str, led: Dict[str, Any]) -> List[str]:
             continue
         issues.append(f"出现台账外案号：{m.group(0)}")
     return issues[:8]
+
+
+def force_survey(text: str, led: Dict[str, Any]) -> tuple:
+    """把正文里与台账不符的调研统计量确定性改写为台账值（台账是唯一事实源）。
+
+    覆盖：发放/有效份数、有效回收率、总体/离职倾向均值、各维度标准化系数。
+    返回 (新文本, 改动处数)。
+    """
+    st = led.get("study", {})
+    mean = ((led.get("scales") or {}).get("离职倾向") or {}).get("均值")
+    expect = {
+        "发放问卷份数": str(st.get("发放")),
+        "有效问卷份数": str(st.get("有效")),
+        "有效回收率": str(st.get("有效率")),
+    }
+    if mean is not None:
+        expect["离职倾向均值"] = str(mean)
+        expect["总体均值"] = str(mean)
+    n = 0
+    out = text
+
+    for key, pat in METRIC_PATTERNS:
+        want_raw = expect.get(key)
+        if want_raw is None:
+            continue
+        want = _norm(want_raw)
+
+        def _sub(m, want_raw=want_raw, want=want):
+            nonlocal n
+            got = _norm(m.group(1))
+            if got == want:
+                return m.group(0)
+            n += 1
+            return m.group(0).replace(m.group(1), want_raw, 1)
+
+        out = re.sub(pat, _sub, out)
+
+    coef = (led.get("model") or {}).get("coef") or {}
+    for dim, val in coef.items():
+        pat = rf"({re.escape(dim)}[^。；\n]{{0,30}}?(?:标准化回归系数|标准化系数|回归系数|系数)\s*(?:为|是|达)?\s*)(0?\.\d{{2,3}})"
+
+        def _sub2(m, val=val):
+            nonlocal n
+            got = _norm(m.group(2))
+            if got == _norm(str(val)):
+                return m.group(0)
+            n += 1
+            return f"{m.group(1)}{val}"
+
+        out = re.sub(pat, _sub2, out)
+    return out, n

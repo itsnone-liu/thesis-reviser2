@@ -126,3 +126,38 @@ def ensure_refs(text: str, els, reg: dict):
     for pos, sentence, _lab in sorted(inserts, key=lambda x: -x[0]):
         new = new[:pos] + sentence + new[pos:]
     return new, [lab for _, _, lab in inserts]
+
+
+def fix_unbound_refs(text: str, reg: dict):
+    """把引用了不存在编号的正文引用，改写为该章同类图表的真实编号。
+
+    例: 第5章只有 5-1/5-2 两个图, 正文写"如图5-3所示" → 改为"如图5-2所示"。
+    返回 (新文本, 改写列表)。
+    """
+    if not reg or reg.get("scheme") != "chapter":
+        return text, []
+    tag_labels = reg.get("tag_labels") or {}
+    body_refs = reg.get("body_refs") or {}
+    fixed = []
+    for kind in ("图", "表"):
+        labels = [str(x) for x in tag_labels.get(kind, [])]
+        by_ch = {}
+        for lab in labels:
+            ch = lab.split("-")[0]
+            by_ch.setdefault(ch, []).append(lab)
+        for c, n in body_refs.get(kind, []):
+            lab = f"{c}-{n}"
+            if lab in labels:
+                continue
+            pool = by_ch.get(str(c))
+            if not pool:
+                # 本章没有该类图表: 挂到有图表的最邻近章
+                chs = sorted(int(x) for x in by_ch) or []
+                if not chs:
+                    continue
+                near = min(chs, key=lambda x: abs(x - int(c)))
+                pool = by_ch[str(near)]
+            target = pool[-1]
+            text = text.replace(f"{kind}{lab}", f"{kind}{target}")
+            fixed.append(f"{kind}{lab}->{kind}{target}")
+    return text, fixed

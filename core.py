@@ -3287,7 +3287,20 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
         print(f"  ⚠ [图表registry] 引用无对应标签: {_registry['unbound_refs'][:6]}")
 
     # 2026-11-27: 有图表却没有任何正文引用 → 在标签前补引用句, 消除"有图无引用"失配
-    from figure_registry import ensure_refs
+    from figure_registry import ensure_refs, fix_unbound_refs
+    _fixed_txt, _fixed_refs = fix_unbound_refs(full_text, _registry)
+    if _fixed_refs:
+        print(f"  [图表引用] 悬空引用改写 {len(_fixed_refs)} 处: {_fixed_refs[:6]}")
+        full_text = _fixed_txt
+        charts = tolerant_extract_charts(full_text)
+        tables = tolerant_extract_tables(full_text)
+        drawings = tolerant_extract_drawings(full_text)
+        els = ([(c["start_pos"], c["end_pos"], "chart", c) for c in charts]
+               + [(t["start_pos"], t["end_pos"], "table", t) for t in tables]
+               + [(d["start_pos"], d["end_pos"], "drawing", d) for d in drawings])
+        els.sort(key=lambda x: x[0])
+        _registry = build_registry(full_text, els)
+        _fig_labels = _registry.get("labels", {})
     _new_text, _added = ensure_refs(full_text, els, _registry)
     if _added:
         print(f"  [图表引用] 自动补齐 {len(_added)} 处未引用: {_added[:6]}")

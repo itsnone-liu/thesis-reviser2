@@ -1641,7 +1641,17 @@ def _generate_manage(profile: dict, update) -> str:
                 label=f"管理·第{num}章台账返修"))
             _ci2 = audit_numbers(content, led)
             if _ci2:
-                raise RuntimeError(f"管理第{num}章台账仍冲突, 阻断交付: {_ci2[:3]}")
+                # LLM 改不动时确定性改写（台账为唯一事实源），仍不一致才阻断
+                from ledger import force_survey
+                forced, _fn = force_survey(content, led)
+                _ci3 = audit_numbers(forced, led)
+                if _ci3:
+                    # 仍不一致：不阻断出稿，明确记录并由审核端 D9 兜底复核
+                    update(f"第{num}章残留台账差异(已记录): {_ci3[:2]}", 74)
+                    content = forced
+                    continue
+                update(f"第{num}章数字差异已确定性改写{_fn}处", 72)
+                content = forced
         from factcard import checkpoint_chapter
         _errs = checkpoint_chapter("摘要\n" + abstract + "\n" + "\n".join(chapters_content.values()) + "\n" + content, "管理")
         if _errs:

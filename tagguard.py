@@ -737,6 +737,19 @@ def check_numeric_consistency(text: str, title: str = "", auto_fix: bool = True)
             by_val.setdefault((round(cv, 4), cu), []).append(o)
         if len(by_val) <= 1:
             continue
+        # 2026-11-27: 多主体/分别列举不是矛盾。例:"三家企业员工人数分别为86人、74人、52人"
+        _spans = sorted({o["span"][0] for o in occs})
+        _multi = False
+        for _pos in _spans:
+            _s = text.rfind("。", 0, _pos)
+            _e = text.find("。", _pos)
+            _sent = text[_s + 1: _e if _e > 0 else len(text)]
+            _vals_in_sent = sum(1 for o in occs if _s < o["span"][0] < (_e if _e > 0 else len(text)))
+            if _vals_in_sent >= 2 and ("分别" in _sent or re.search(r"[ABC甲乙丙丁]\s*(企业|公司|单位|项目)", _sent)):
+                _multi = True
+                break
+        if _multi:
+            continue
         vals_str = " vs ".join(
             f"{v[0]:g}{v[1]}×{len(oo)}" for v, oo in by_val.items())
         conflict = {"name": name, "qualifier": qualifier, "values": vals_str,
