@@ -1456,6 +1456,27 @@ def _call_llm_checked(prompt: str, max_tokens: int, min_chars: int = 200,
     return content
 
 
+def _cn_chars(s: str) -> int:
+    return len(re.findall(r"[\u4e00-\u9fff]", s or ""))
+
+
+def _ensure_chapter_length(content, name, num, update, led=None, ratio=0.92):
+    """字数对账 + 定向扩写: 章节实测字数低于目标 ratio 时, 只扩写该章, 不动其他章。"""
+    target = MG_WORD_LIMITS.get(name, 1000)
+    got = _cn_chars(content)
+    if got >= int(target * ratio):
+        return content
+    update(f"第{num}章{name}仅{got}字(<{int(target*ratio)}), 定向扩写至{target}字...", 70)
+    prompt = (f"把下面这段论文第{num}章《{name}》扩写到{target}字左右(当前{got}字)。"
+              "只补充论证展开、数据解读与管理含义; 不得引入新数字, 不得改动已有数字; "
+              "不得删除已有的 <chart .../> 与 <table .../> 标签; 保持小标题与段落结构。只输出正文:" + chr(10) + chr(10) + content)
+    try:
+        out = clean_text(_call_llm_checked(prompt, max_tokens=max(target * 3, 2000), label=f"管理·第{num}章扩写"))
+    except Exception:
+        return content
+    return out if _cn_chars(out) > got else content
+
+
 def generate(profile: dict, paper_type: str, update=None) -> str:
     """生成完整论文文本（含标签）"""
     if update is None:
@@ -1525,6 +1546,7 @@ def _generate_manage(profile: dict, update) -> str:
         content = clean_text(content)
         # 去除章节编号前缀
         content = re.sub(r'^第[一二三四五六\d]+章.*?\n', '', content).strip()
+        content = _ensure_chapter_length(content, name, num, update, led)
         # 管理类也必须有真实章节检查点；检查异常或未消除冲突均阻断交付。
         # 台账对账(确定性): 本章数字必须与冻结台账一致, 违规只重写违规句
         _ci = audit_numbers(content, led)
