@@ -26,6 +26,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import audit_final as AF
 
 CH_HEAD = AF.CH_HEAD
+AR_CH_HEAD = AF.AR_CH_HEAD
+IS_CHAPTER_HEAD = AF.is_chapter_head
+is_chapter_head = AF.is_chapter_head
 PLACEHOLDER_RE = AF.PLACEHOLDER_RE
 
 # ---- 领域常量 ----
@@ -51,26 +54,30 @@ def _toc_line(ts: str) -> bool:
     """目录条目特征: 标题形态 + 行尾页码( '...概况\\t1' / '...设计……3' )。"""
     if not re.search(r"[\t\u3000 .…·]\d{1,3}$", ts):
         return False
-    return bool(CH_HEAD.match(ts) or SUB_HEAD.match(ts) or re.match(r"^(参考文献|致谢|结论|附录)", ts))
+    return bool(IS_CHAPTER_HEAD(ts) or SUB_HEAD.match(ts) or re.match(r"^(参考文献|致谢|结论|附录)", ts))
 
 
-def split_zones(paras):
+def split_zones(paras, styles=None):
     """把段落切成 (前言区, 目录区, 正文区, 文献区, 尾部区)。
     目录区= 目录标题→第一个**不带页码尾巴**的章标题(目录条目自身也是章标题形态,
     靠行尾页码区分); 文献区= 参考文献标题→致谢/附录/结尾。"""
+    styles = styles or [""] * len(paras)
     n = len(paras)
     toc_start = body_start = ref_start = tail_start = None
+    heading_body = next((i for i, (t, st) in enumerate(zip(paras, styles)) if i > (toc_start or -1) and st == "Heading 1" and IS_CHAPTER_HEAD(t)), None)
     for i, t in enumerate(paras):
         ts = t.strip()
         if toc_start is None and i < n * 0.4 and TOC_TITLE.match(ts):
             toc_start = i
-        elif toc_start is not None and body_start is None and CH_HEAD.match(ts) and i > toc_start:
+        elif toc_start is not None and body_start is None and IS_CHAPTER_HEAD(ts) and i > toc_start:
             if not _toc_line(ts):  # 带页码尾巴的是目录条目, 不是正文标题
                 body_start = i
         if body_start is not None and ref_start is None and re.match(r"^\s*参考文献\s*$|^\s*参\s*考\s*文\s*献\s*$", ts):
             ref_start = i
         if ref_start is not None and tail_start is None and re.match(r"^\s*(致\s*谢|谢\s*辞|附\s*录|攻读)", ts):
             tail_start = i
+    if heading_body is not None:
+        body_start = heading_body
     if toc_start is None:
         toc_start = body_start = 0
     if body_start is None:
@@ -94,6 +101,8 @@ def audit_toc(zones):
     problems, notes = [], {}
     toc_lines = [t.strip() for t in zones["toc"] if t.strip() and not TOC_TITLE.match(t.strip())]
     if not toc_lines:
+        if any(TOC_TITLE.match(t.strip()) for t in zones["toc"]):
+            return ["⚠️目录为Word自动目录域，条目文本不可读；需在Word中更新并人工核对"], {"toc_lines": 0, "toc_field_unreadable": True}
         return ["❌未找到目录"], {"toc_lines": 0}
     entries = []  # (标题, 页码 or None)
     for ln in toc_lines:
@@ -122,7 +131,7 @@ def audit_toc(zones):
                 and not re.match(r"^(参考文献|致谢|结论|附录)", e[0])]
     if only_toc:
         problems.append(f"❌目录{len(only_toc)}条正文无对应:" + ";".join(o[0][:18] for o in only_toc[:3]))
-    miss_body = [h for h in body_heads if norm(h) not in toc_set and CH_HEAD.match(h)]
+    miss_body = [h for h in body_heads if norm(h) not in toc_set and IS_CHAPTER_HEAD(h)]
     if miss_body:
         problems.append(f"⚠️{len(miss_body)}个章标题未入目录:" + ";".join(h[:16] for h in miss_body[:3]))
     return problems, notes
@@ -137,8 +146,9 @@ def audit_heads(zones):
         if _toc_line(ts):
             continue  # 目录条目混入防御
         m = CH_HEAD.match(ts)
-        if m:
-            cn = re.sub(r"^第([一二三四五六七八九十\d]+)章.*", lambda x: x.group(1), ts)
+        if IS_CHAPTER_HEAD(ts):
+            am = AR_CH_HEAD.match(ts)
+            cn = am.group(1) if am else (m.group(1)[1:-1] if m else "")
             chapters.append(cn)
             continue
         m2 = SUB_HEAD.match(ts)
@@ -187,7 +197,7 @@ def audit_tables_notes(zones, tables):
 def audit_abstracts(zones, paras):
     text_all = "\n".join(paras)
     probs = []
-    if not ABSTRACT_CN.match("\n".join(zones["pre"])) and "摘要" not in "\n".join(zones["pre"])[:600]:
+    if not ABSTRACT_CN.match("\n".join(zones["pre"])) and not re.search(r"摘\s*要", "\n".join(zones["pre"])[:600]):
         probs.append("❌前置区无中文摘要标题")
     if not re.search(r"关键词\s*[:：]", "\n".join(zones["pre"]) + "\n".join(zones["toc"])[:200]):
         if not re.search(r"关键词\s*[:：]", text_all[:3000]):
@@ -260,15 +270,20 @@ def audit_citations(zones, path=None):
     for m in REF_CITE.finditer(body_text):
         for x in re.findall(r"\d{1,3}", m.group(0)):
             cites.add(int(x))
-    refs = [t.strip() for t in zones["refs"] if re.match(r"^\[\d+\]", t.strip())]
+    ref_lines = [t.strip() for t in zones["refs"] if t.strip() and len(t.strip()) >= 12
+                 and (re.match(r"^(?:\[\s*\d+\s*\]|［\s*\d+\s*］|\d+[.．、])", t.strip())
+                      or (re.search(r"[，。；：,.;《》]", t) and (re.search(r"\b(?:19|20)\d{2}\b", t) or re.search(r"出版社|人民法院|人民检察院|法规|法条|公报|条例|司法解释|法律\s*出版社", t))))]
+    refs = [t for t in ref_lines if re.match(r"^(?:\[\s*\d+\s*\]|［\s*\d+\s*］|\d+[.．、])", t)]
     ref_nums = set()
-    for r in refs:
-        m = re.match(r"^\[(\d+)\]", r)
-        if m:
-            ref_nums.add(int(m.group(1)))
+    for i, r in enumerate(refs, 1):
+        m = re.match(r"^(?:\[\s*(\d+)\s*\]|［\s*(\d+)\s*］|(\d+)[.．、])", r)
+        if m: ref_nums.add(int(next(g for g in m.groups() if g)))
     probs = []
+    if not ref_lines:
+        return ["❌参考文献区无可识别条目"], {"refs": 0, "cites": len(cites)}
     if not refs:
-        return ["❌参考文献区无[编号]条目"], {"refs": 0, "cites": len(cites)}
+        probs.append("⚠️文献条目未编号，需核对学校格式")
+        ref_nums = set(range(1, len(ref_lines) + 1))
     over = sorted(c for c in cites if c > max(ref_nums))
     if over:
         probs.append(f"❌正文引用超出文献范围:{over[:6]}")
@@ -309,9 +324,11 @@ def audit_one(path, ptype):
     problems, notes = [], {}
     try:
         paras, tables, imgs = AF.load_docx(path)
+        from docx import Document
+        d = Document(path)
     except Exception as e:
         return {"file": path, "verdict": "❌", "problems": [f"无法解析:{e}"], "notes": {}}
-    zones = split_zones(paras)
+    zones = split_zones(paras, [p.style.name for p in d.paragraphs])
     # 若同目录存在旁车TXT，终审必须回溯TXT层；无TXT时明确记录 unavailable，不能冒充全链路通过。
     txt_candidates = [path[:-5] + ".txt", os.path.splitext(path)[0] + ".txt"]
     txt_path = next((p for p in txt_candidates if os.path.isfile(p)), None)

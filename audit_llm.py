@@ -82,7 +82,7 @@ def call_llm(prompt, use_proxy=False, timeout=90):
 def extract_material(path):
     d = Document(path)
     paras = [p.text.strip() for p in d.paragraphs]
-    zones = AD.split_zones([p.text for p in d.paragraphs])
+    zones = AD.split_zones([p.text for p in d.paragraphs], [p.style.name for p in d.paragraphs])
     # 题目: 封面"论文题目：xxx" 或首行含"题目"
     title = ""
     for t in paras[:16]:
@@ -102,7 +102,7 @@ def extract_material(path):
     for t in zones["body"]:
         if not t:
             continue
-        if AD.CH_HEAD.match(t) and not AD._toc_line(t):
+        if AD.is_chapter_head(t) and not AD._toc_line(t):
             if cur_head and buf:
                 chapters.append((cur_head, " ".join(buf)[:220]))
             cur_head, buf = t, []
@@ -121,7 +121,7 @@ def extract_material(path):
         if re.search(r"结论|总结", h):
             concl = f"{h} — {fp[:200]}"
     # 参考文献
-    refs = [t for t in zones["refs"] if re.match(r"^\[\d+\]", t)][:6]
+    refs = [t for t in zones["refs"] if t.strip() and len(t.strip()) >= 12 and (re.match(r"^(?:\[\s*\d+\s*\]|［\s*\d+\s*］|\d+[.．、])", t.strip()) or (re.search(r"[，。；：,.;《》]", t) and (re.search(r"\b(?:19|20)\d{2}\b", t) or re.search(r"出版社|人民法院|人民检察院|法规|法条|公报|条例|司法解释", t))))][:6]
     return {
         "title": title, "abstract": abstract,
         "chapters": chapters[:10], "conclusion": concl, "refs": refs,

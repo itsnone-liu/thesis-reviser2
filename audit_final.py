@@ -13,6 +13,11 @@ TYPE_DIR = {"土木": "土木", "机械": "机械", "经管": "管理", "设计"
 WORD_MIN = {"管理": 800, "机械": 800, "土木": 800, "设计": 900, "法学": 900}
 WORD_MIN_SPECIAL = 500  # 绪论/结论/总结/参考文献章
 CH_HEAD = re.compile(r"^(第[一二三四五六七八九十\d]+章)\s*(\S.{0,28})$")
+AR_CH_HEAD = re.compile(r"^(\d{1,2})(?:([^\d.\s].{0,40})|\s+([^\d].{0,40})|\.\s+([^\d].{0,40}))$")
+
+def is_chapter_head(text):
+    s = text.strip()
+    return bool(CH_HEAD.match(s) or AR_CH_HEAD.match(s))
 CH_HEAD.match  # noqa
 CAPT_RE = {"图": re.compile(r"^(图\s*(\d{1,2}))[  \u3000]*\S"), "表": re.compile(r"^(表\s*(\d{1,2}))[  \u3000]*\S")}
 REF_RE = re.compile(r"[如见]?[图表]\s*(\d{1,2})")
@@ -111,6 +116,8 @@ def _pct_check(tbl, warn_prefix):
 
 def audit_docx_only(path, ptype):
     paras, tables, imgs = load_docx(path)
+    from docx import Document
+    doc = Document(path)
     _doc = Document(path)
     text = "\n".join(paras)
     res = {"file": path, "type": ptype, "problems": [], "verdict": "✅",
@@ -123,21 +130,22 @@ def audit_docx_only(path, ptype):
             res["problems"].append(f"封面缺字段[{fld}]")
 
     # ---- 摘要/关键词/目录 ----
-    if "摘要" not in text[:4000]:
+    if not re.search(r"摘\s*要", text[:4000]):
         res["problems"].append("缺摘要")
     else:
-        m = re.search(r"摘要\s*\n(.{80,})", text, re.S)
+        m = re.search(r"摘\s*要\s*\n(.{80,})", text, re.S)
         if not m:
             res["problems"].append("摘要过短")
     if not re.search(r"关键词", text[:6000]):
         res["problems"].append("缺关键词")
-    if "目录" not in text[:8000]:
+    if not re.search(r"目\s*录", text[:8000]):
         res["problems"].append("缺目录")
 
     # ---- 章节(剥离目录区: 首个正文章头之前带\t页码的行) ----
-    body_start = 0
+    body_start = next((i for i, para in enumerate(_doc.paragraphs) if para.style.name == "Heading 1" and is_chapter_head(para.text)), None)
+    if body_start is None: body_start = 0
     for i, p in enumerate(paras):
-        if re.match(r"^第[一二三四五六七八九十\d]+章", p.strip()) and "\t" not in p:
+        if body_start == 0 and is_chapter_head(p) and "\t" not in p:
             body_start = i
             break
     body = paras[body_start:]
@@ -145,7 +153,8 @@ def audit_docx_only(path, ptype):
     chs = []  # (title, start_idx)
     for i, p in enumerate(body):
         s = p.strip()
-        if re.match(r"^第[一二三四五六七八九十\d]+章", s) and "\t" not in s and len(s) < 80 \
+        original = _doc.paragraphs[body_start + i] if body_start + i < len(doc.paragraphs) else None
+        if is_chapter_head(s) and (original is None or original.style.name == "Heading 1" or body_start == 0) and "\t" not in s and len(s) < 80 \
                 and not re.search(r"[。；]", s):
             chs.append((s, i))
     res["stats"]["chapters"] = len(chs)
@@ -247,21 +256,26 @@ def audit_docx_only(path, ptype):
         if w:
             res["problems"].append(w)
 
-    # ---- 参考文献 ----
-    m = re.search(r"参考文献\s*\n((?:\[?\d+\]?[^\n]+\n?)+)", text)
-    if not m:
-        m = re.search(r"参考文献\s*\n(.{200,})", text, re.S)
-    ref_line_re = re.compile(r'^\s*(?:\[\s*(\d+)\s*\]|［\s*(\d+)\s*］|(\d+)\.)', re.M)
-    refs = []
-    if m:
-        for rm in ref_line_re.finditer(m.group(1)):
-            refs.append(next((g for g in rm.groups() if g), ""))
-    n_refs = len(set(refs))
+    # ---- 参考文献：仅在标题到致谢/附录等范围内识别真实条目 ----
+    ref_lines = []
+    ref_start = next((i for i, line in enumerate(paras) if re.fullmatch(r"\s*参考文献\s*", line)), None)
+    if ref_start is not None:
+        for line in paras[ref_start + 1:]:
+            if re.match(r"^\s*(致谢|谢辞|附录|攻读)", line):
+                break
+            t = line.strip()
+            if not t or len(t) < 12:
+                continue
+            if re.match(r"^(?:\[\s*\d+\s*\]|［\s*\d+\s*］|\d+[.．、])", t):
+                ref_lines.append(t)
+            elif re.search(r"[，。；：,.;《》]", t) and (re.search(r"\b(?:19|20)\d{2}\b", t) or re.search(r"出版社|人民法院|人民检察院|法规|法条|公报|条例|司法解释|法律\s*出版社", t)):
+                ref_lines.append(t)
+    n_refs = len(set(ref_lines))
     res["stats"]["refs"] = n_refs
     if n_refs < 10:
         res["problems"].append(f"参考文献不足({n_refs}<10)")
-    if m and not refs:
-        res["problems"].append("参考文献无[1][2]编号条目")
+    if ref_start is not None and ref_lines and not any(re.match(r"^(?:\[\s*\d+|［\s*\d+|\d+[.．、])", x) for x in ref_lines):
+        res["problems"].append("文献条目未编号，需核对学校格式")
 
     # ---- 占位残留 ----
     ph = PLACEHOLDER_RE.findall(text)
@@ -311,10 +325,16 @@ def _law_checks(paras, text, res):
         st["law_keywords"] = nk
         if not (3 <= nk <= 5):
             res["problems"].append(f"法学关键词数({nk}不在3-5)")
-    if not re.search(r"指导性案例|指导案例\d+号|裁判文书网|北大法宝|公报|典型案例", text):
-        res["problems"].append("缺案例来源标注")
-    if not re.search(r"指导案例\s*\d+\s*号", text):
-        res["problems"].append("缺案号(指导案例N号)")
+    case_titles = re.findall(r"(?:以|——|：|:|《)([^，。；：:（）()]{2,36}(?:案|纠纷案|事件))", text)
+    has_source = bool(re.search(r"指导性案例|指导案例\s*\d+\s*号|检例第\s*\d+\s*号|裁判文书网|北大法宝|人民法院案例库|法院公报|最高人民法院公报|最高人民检察院", text))
+    has_case_number = bool(re.search(r"(?:指导案例\s*\d+\s*号|检例第\s*\d+\s*号|（?\d{4}）?[\w省市区法院刑民行赔执再终初字第号\-]{6,30})", text))
+    if not case_titles:
+        res["problems"].append("案例核查：未识别到具体案例名称，请补充可识别案例名称")
+    if not has_source:
+        res["problems"].append("案例核查：未见可追溯的案例出处标注（如指导性案例批次/案例库/裁判文书来源）")
+    if not has_case_number:
+        res["problems"].append("案例核查：未见可识别案号/案例编号；请逐案补充（仅有案例名称不等于案号）")
+    # 有案名及可识别出处标注即满足本项；程序不承担外部真实性核验。
     return st
 
 

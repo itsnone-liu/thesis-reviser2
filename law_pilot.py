@@ -53,7 +53,7 @@ def law_audit(txt: str, cases: list) -> list:
     probs = []
     body = re.sub(r'---PAGE_BREAK---', '', txt)
     body = re.sub(r'(?s)目录\n.*?\n(?=\n*第1章)', '', body, count=1)   # 剥目录区, 防审计误配
-    m = re.search(r'第1章.*?(?=参考文献|$)', body, re.S)
+    m = re.search(r'(?:第1章|^1\s*\.?\s*[^\n]+).*?(?=参考文献|$)', body, re.S | re.M)
     if not m:
         probs.append("未找到正文区")
     else:
@@ -67,8 +67,15 @@ def law_audit(txt: str, cases: list) -> list:
     if kw:
         n = len([k for k in re.split(r'[;；]', kw.group(1)) if k.strip()])
         probs.append(f"OK关键词{n}个" if 3 <= n <= 5 else f"❌关键词{n}个 不在3-5")
-    rn = len(re.findall(r'^\[\d+\]', body, re.M))
+    refzone = re.search(r"参考文献\s*\n(.*?)(?=\n\s*(?:致\s*谢|附\s*录)|$)", body, re.S)
+    reftext = refzone.group(1) if refzone else ""
+    entries = [line.strip() for line in reftext.splitlines() if len(line.strip()) >= 12 and
+               (re.match(r"^(?:\[\d+\]|［\d+］|\d+[.．、])", line.strip()) or
+                (re.search(r"[，。；：,.;《》]", line) and re.search(r"\b(?:19|20)\d{2}\b|出版社|人民法院|法条|法规|公报|条例|司法解释", line)))]
+    rn = len(entries)
     probs.append(f"OK文献{rn}条" if rn >= 10 else f"❌文献{rn}条 < 10")
+    if entries and not any(re.match(r"^(?:\[\d+\]|［\d+］|\d+[.．、])", line) for line in entries):
+        probs.append("文献条目未编号，需核对学校格式")
     cons = caselib.check_consistency(body, cases)
     probs += cons if cons else ["OK案例一致性(案号/特征词/来源)"]
     return probs
