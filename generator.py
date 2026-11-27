@@ -1500,6 +1500,47 @@ def _param_gate(content, ple, num, update, label):
     return fixed
 
 
+
+TOTAL_CHARS_MIN = {"管理": 10000, "经管": 10000, "设计": 8000, "机械": 8000, "土木": 8000, "法学": 8000}
+
+
+def _ensure_total_length(txt: str, ptype: str, update, rounds: int = 2) -> str:
+    """全文总字数门：不足则按章定向扩写（只扩最短的章，不动其它章）。"""
+    mn = TOTAL_CHARS_MIN.get(ptype, 8000)
+    for r in range(rounds):
+        got = _cn_chars(txt)
+        if got >= mn:
+            return txt
+        # 按 PAGE_BREAK 切章，找中文字数最少且是"第N章"的那一块
+        blocks = txt.split("---PAGE_BREAK---")
+        cand = []
+        for i, b in enumerate(blocks):
+            m = re.match(r"\s*第(\d+)章\s*([^\n]{2,12})", b)
+            if m:
+                cand.append((_cn_chars(b), i, int(m.group(1)), m.group(2).strip()))
+        if not cand:
+            return txt
+        cand.sort()
+        _, idx, num, name = cand[0]
+        deficit = mn - got
+        target = _cn_chars(blocks[idx]) + max(deficit, 600)
+        update(f"全文{got}字<{mn}, 扩写第{num}章《{name}》至约{target}字...", 95)
+        prompt = (f"把下面这篇论文的第{num}章《{name}》扩写到约{target}字（当前{_cn_chars(blocks[idx])}字）。"
+                  "只补充论证展开、数据解读、案例细节与管理/工程含义；"
+                  "不得引入新数字、不得改动已有数字与参数；不得删除或新增 <chart .../>、<table .../> 标签；"
+                  "保持小标题与段落结构。只输出该章正文：\n\n" + blocks[idx])
+        try:
+            new_block = clean_text(_call_llm_checked(prompt, max_tokens=max(target * 3, 3000),
+                                                     label=f"{ptype}·第{num}章总字数扩写"))
+        except Exception:
+            return txt
+        if _cn_chars(new_block) <= _cn_chars(blocks[idx]):
+            return txt
+        blocks[idx] = "\n" + new_block + "\n"
+        txt = "---PAGE_BREAK---".join(blocks)
+    return txt
+
+
 def generate(profile: dict, paper_type: str, update=None) -> str:
     """生成完整论文文本（含标签）"""
     if update is None:
@@ -1620,6 +1661,7 @@ def _generate_manage(profile: dict, update) -> str:
     txt += "参考文献\n" + "\n".join(refs)
 
     # LLM格式校验（Layer 3）
+    txt = _ensure_total_length(txt, "管理", update)
     txt = _prepend_paper_title(txt, profile)
     try:
         txt = validate_tag_format(txt, "管理")
@@ -1730,6 +1772,7 @@ def _generate_design(profile: dict, update) -> str:
         txt = validate_tag_format(txt, "设计")
     except Exception as exc:
         raise RuntimeError(f"设计标签格式校验失败: {exc}") from exc
+    txt = _ensure_total_length(txt, "设计", update)
     txt = _prepend_paper_title(txt, profile)
     update("生成完成！", 100)
     return txt
@@ -1967,6 +2010,7 @@ def _generate_mechanical(profile: dict, update) -> str:
         txt += "---PAGE_BREAK---\n"
     txt += "参考文献\n" + "\n".join(refs)
 
+    txt = _ensure_total_length(txt, "机械", update)
     txt = _prepend_paper_title(txt, profile)
     txt = normalize_mechanical_drawing_tags(txt)
     try:
@@ -2069,6 +2113,7 @@ def _generate_civil(profile: dict, update) -> str:
         head, sep, tail = txt.partition("---PAGE_BREAK---\n第2章")
         if sep and "<table" not in head:
             txt = head.rstrip() + "\n\n" + fallback_table + "\n\n" + sep + tail.lstrip()
+    txt = _ensure_total_length(txt, "土木", update)
     txt = _prepend_paper_title(txt, profile)
     try:
         txt = validate_tag_format(txt, "土木")
@@ -2168,6 +2213,9 @@ def _generate_law(profile: dict, update) -> str:
     law_type = profile.get("law_type", "T1")
     case = profile.get("case") or {}
     cluster = profile.get("cluster") or ([case] if case else [])
+    # 2026-11-27: 案例台账——案号/案名以案例库为唯一事实源, 防止正文编造案号
+    from ledger import build_case_ledger, case_block, audit_case
+    cled = build_case_ledger(cluster if law_type == "T2" else [case])
     title = profile.get("title", "")
     if law_type == "T2":
         chapters_tbl = LAW_T2_CHAPTERS
@@ -2211,13 +2259,26 @@ def _generate_law(profile: dict, update) -> str:
         except Exception as exc:
             raise RuntimeError(f"法学事实卡生成失败: {exc}") from exc
         if law_type == "T2":
-            prompt = lw_chapter_prompt_t2(title, cluster, name, num, limit, prev) + _card + FIGURES_DECL_RULE
+            prompt = (lw_chapter_prompt_t2(title, cluster, name, num, limit, prev) + _card
+                      + FIGURES_DECL_RULE + case_block(cled))
         else:
-            prompt = lw_chapter_prompt(title, case, name, num, limit, prev) + _card + FIGURES_DECL_RULE
+            prompt = (lw_chapter_prompt(title, case, name, num, limit, prev) + _card
+                      + FIGURES_DECL_RULE + case_block(cled))
         content = _call_llm_checked(prompt, max_tokens=max(4096, int(limit * 2.2)),
                                     label=f"法学·第{num}章{name}")
         content = clean_text(content)
         content = re.sub(r'^第[一二三四五六\d]+章.*?\n', '', content).strip()
+        # 案例台账对账：出现库外案号 = 编造案件，必须修掉
+        _ki = audit_case(content, cled)
+        if _ki:
+            update(f"第{num}章出现库外案号({len(_ki)}处), 定向返修...", pct)
+            content = clean_text(_call_llm_checked(
+                "下面正文出现了案例库里不存在的案号，请把它们改成真实案号或删除该引用，"
+                "其余内容与结构保持不变，只输出正文：\n" + "；".join(_ki[:5]) + "\n\n" + content,
+                max_tokens=max(4096, int(limit * 2.2)), label=f"法学·第{num}章案号返修"))
+            _ki2 = audit_case(content, cled)
+            if _ki2:
+                raise RuntimeError(f"法学第{num}章仍存在库外案号, 阻断交付: {_ki2[:3]}")
         from factcard import checkpoint_chapter
         _errs = checkpoint_chapter("摘要\n" + abstract + "\n" + "\n".join(b for _, _, b in chapters_content) + "\n" + content, "法学")
         if _errs:
@@ -2256,6 +2317,7 @@ def _generate_law(profile: dict, update) -> str:
         txt += f"第{num}章 {name}\n{content}\n\n"
         txt += "---PAGE_BREAK---\n"
     txt += "参考文献\n" + "\n".join(f"[{i}] {r}" for i, r in enumerate(refs, 1))
+    txt = _ensure_total_length(txt, "法学", update)
     txt = _prepend_paper_title(txt, profile)
     update("生成完成！", 100)
     return txt

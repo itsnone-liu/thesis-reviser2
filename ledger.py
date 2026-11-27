@@ -301,3 +301,58 @@ def force_params(text: str, led: Dict[str, Any]) -> tuple:
 
         out = pat.sub(_sub, out)
     return out, n
+
+
+# ============ 法学案例台账（2026-11-27） ============
+# 法学的"数字"是案件事实：案号、名称、裁判结果。案例库是唯一事实源，
+# 生成时 PDF 里一旦出现库外案号，等于凭空编案，必须拦。
+
+CASE_NO_RE = re.compile(r"[（(]\s*(?:19|20)\d{2}\s*[）)]\s*[^\s，。；]{1,20}?号|指导(?:性)?案例\s*\d+\s*号|第\s*\d+\s*号")
+
+
+def build_case_ledger(cases: List[Dict[str, Any]]) -> Dict[str, Any]:
+    items = []
+    for c in cases or []:
+        if not isinstance(c, dict):
+            continue
+        items.append({
+            "名称": (c.get("名称") or "")[:60],
+            "案号": (c.get("案号") or "").strip(),
+            "要点": (c.get("裁判要点") or "")[:80],
+        })
+    led = {"cases": items, "frozen": True}
+    led["hash"] = hashlib.sha256(json.dumps(led, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
+    return led
+
+
+def case_block(led: Dict[str, Any]) -> str:
+    cases = led.get("cases") or []
+    if not cases:
+        return ""
+    lines = [f"\n\n【案例台账（唯一事实来源，禁止改写案号与当事人）】hash={led.get('hash')}"]
+    for c in cases:
+        lines.append(f"- 《{c['名称']}》案号：{c['案号']}")
+    lines.append("- 硬性约束：正文只能出现上述案号；不得编造其他案号、审理法院或裁判日期；引用案例时须与名称一致。")
+    return "\n".join(lines) + "\n"
+
+
+def _case_norm(v: str) -> str:
+    """案号归一：去空白，统一"指导性案例/指导案例"，全角括号转半角。"""
+    v = re.sub(r"\s+", "", str(v or ""))
+    v = v.replace("指导性案例", "指导案例")
+    return v.replace("（", "(").replace("）", ")")
+
+
+def audit_case(text: str, led: Dict[str, Any]) -> List[str]:
+    known = {(c.get("案号") or "") for c in (led.get("cases") or [])}
+    known_norm = {_case_norm(k) for k in known if k}
+    issues = []
+    for m in CASE_NO_RE.finditer(text or ""):
+        got = _case_norm(m.group(0))
+        if got in known_norm:
+            continue
+        # 指导案例N号 形式的台账项也可能只存了简称，做一次包含匹配
+        if any(got in k or k in got for k in known_norm if k):
+            continue
+        issues.append(f"出现台账外案号：{m.group(0)}")
+    return issues[:8]
