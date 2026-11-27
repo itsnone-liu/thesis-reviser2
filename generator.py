@@ -1515,9 +1515,13 @@ def _ensure_total_length(txt: str, ptype: str, update, rounds: int = 2) -> str:
         blocks = txt.split("---PAGE_BREAK---")
         cand = []
         for i, b in enumerate(blocks):
-            m = re.match(r"\s*第(\d+)章\s*([^\n]{2,12})", b)
-            if m:
-                cand.append((_cn_chars(b), i, int(m.group(1)), m.group(2).strip()))
+            heads = re.findall(r"第(\d+)章\s*([^\n]{2,12})", b)
+            if not heads:
+                continue
+            if len(heads) >= 3:      # 目录块：含多个章标题，不能当章节扩写
+                continue
+            num, name = int(heads[0][0]), heads[0][1].strip()
+            cand.append((_cn_chars(b), i, num, name))
         if not cand:
             return txt
         cand.sort()
@@ -1539,6 +1543,21 @@ def _ensure_total_length(txt: str, ptype: str, update, rounds: int = 2) -> str:
         blocks[idx] = "\n" + new_block + "\n"
         txt = "---PAGE_BREAK---".join(blocks)
     return txt
+
+
+
+def _final_param_pass(txt, ple, update, label="收尾参数对账"):
+    """全文收尾闸门：把与台账不符的参数确定性改写，仍不一致则阻断。"""
+    from ledger import audit_params, force_params
+    issues = audit_params(txt, ple)
+    if not issues:
+        return txt
+    fixed, n = force_params(txt, ple)
+    left = audit_params(fixed, ple)
+    if left:
+        raise RuntimeError(f"{label}仍不一致, 阻断交付: {left[:3]}")
+    update(f"{label}: 改写{n}处与台账不一致的参数", 96)
+    return fixed
 
 
 def generate(profile: dict, paper_type: str, update=None) -> str:
@@ -1774,6 +1793,7 @@ def _generate_design(profile: dict, update) -> str:
         raise RuntimeError(f"设计标签格式校验失败: {exc}") from exc
     txt = _ensure_total_length(txt, "设计", update)
     txt = _prepend_paper_title(txt, profile)
+    txt = _final_param_pass(txt, ple, update, "设计收尾参数对账")
     update("生成完成！", 100)
     return txt
 
@@ -2012,6 +2032,7 @@ def _generate_mechanical(profile: dict, update) -> str:
 
     txt = _ensure_total_length(txt, "机械", update)
     txt = _prepend_paper_title(txt, profile)
+    txt = _final_param_pass(txt, ple, update, "机械收尾参数对账")
     txt = normalize_mechanical_drawing_tags(txt)
     try:
         txt = validate_tag_format(txt, "机械")
@@ -2115,6 +2136,7 @@ def _generate_civil(profile: dict, update) -> str:
             txt = head.rstrip() + "\n\n" + fallback_table + "\n\n" + sep + tail.lstrip()
     txt = _ensure_total_length(txt, "土木", update)
     txt = _prepend_paper_title(txt, profile)
+    txt = _final_param_pass(txt, ple, update, "土木收尾参数对账")
     try:
         txt = validate_tag_format(txt, "土木")
     except Exception as exc:
