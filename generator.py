@@ -1477,6 +1477,29 @@ def _ensure_chapter_length(content, name, num, update, led=None, ratio=0.92):
     return out if _cn_chars(out) > got else content
 
 
+
+def _param_gate(content, ple, num, update, label):
+    """参数台账对账 + 定向返修；返修后仍冲突则阻断交付。"""
+    from ledger import audit_params, param_repair_hint, force_params
+    issues = audit_params(content, ple)
+    if not issues:
+        return content
+    update(f"第{num}章参数与台账不符({len(issues)}处), 定向返修...", 70)
+    fixed = clean_text(_call_llm_checked(
+        param_repair_hint(issues, ple) + "\n\n待修改正文：\n" + content,
+        max_tokens=max(len(content) * 2, 2000), label=label))
+    left = audit_params(fixed, ple)
+    if left:
+        # LLM 改不动时确定性改写(台账是唯一事实源), 仍不一致才阻断
+        forced, n = force_params(fixed, ple)
+        left2 = audit_params(forced, ple)
+        if left2:
+            raise RuntimeError(f"第{num}章参数仍与台账冲突, 阻断交付: {left2[:3]}")
+        update(f"第{num}章参数差异已确定性改写{n}处", 72)
+        return forced
+    return fixed
+
+
 def generate(profile: dict, paper_type: str, update=None) -> str:
     """生成完整论文文本（含标签）"""
     if update is None:
@@ -1609,6 +1632,9 @@ def _generate_manage(profile: dict, update) -> str:
 
 def _generate_design(profile: dict, update) -> str:
     """生设计类论文"""
+    from ledger import build_param_ledger, params_block
+    ple = build_param_ledger(profile, "设计", update=update)
+
     # 1. 大纲
     update("正在生成大纲...", 3)
     outline = generate_outline(profile)
@@ -1635,10 +1661,11 @@ def _generate_design(profile: dict, update) -> str:
             _card = build_fact_card(f"摘要\n{abstract}\n" + "\n".join(b for _, b in chapters_content), "设计")
         except Exception as exc:
             raise RuntimeError(f"设计事实卡生成失败: {exc}") from exc
-        prompt = dj_chapter_prompt(name, num, profile, outline) + _card + FIGURES_DECL_RULE
+        prompt = dj_chapter_prompt(name, num, profile, outline) + _card + FIGURES_DECL_RULE + params_block(ple, f"第{num}章")
         content = _call_llm_checked(prompt, max_tokens=SJ_WORD_LIMITS.get(name, 1000) * 2,
                                     label=f"设计·第{num}章{name}")
         content = clean_text(content)
+        content = _param_gate(content, ple, num, update, f"第{num}章{name}参数对账")
         content = re.sub(r'^第[一二三四五六\d]+章.*?\n', '', content).strip()
         from factcard import checkpoint_chapter
         _errs = checkpoint_chapter("摘要\n" + abstract + "\n" + "\n".join(b for _, b in chapters_content) + "\n" + content, "设计")
@@ -1839,6 +1866,9 @@ def _unify_mech_gate_conflicts(body: str, prefix: str, errs: list, spec: dict):
 
 def _generate_mechanical(profile: dict, update) -> str:
     """生成机械设计类论文"""
+    from ledger import build_param_ledger, params_block
+    ple = build_param_ledger(profile, "机械", update=update)
+
     update("正在生成大纲...", 3)
     outline = mc_build_outline(profile)
 
@@ -1873,10 +1903,11 @@ def _generate_mechanical(profile: dict, update) -> str:
             _card = build_fact_card(f"摘要\n{abstract}\n" + "\n".join(b for _, b, _ in chapters_content), "机械")
         except Exception as exc:
             raise RuntimeError(f"机械事实卡生成失败: {exc}") from exc
-        prompt = mc_chapter_prompt(name, num, profile, outline, machine_spec) + _card + FIGURES_DECL_RULE
+        prompt = mc_chapter_prompt(name, num, profile, outline, machine_spec) + _card + FIGURES_DECL_RULE + params_block(ple, f"第{num}章")
         content = _call_llm_checked(prompt, max_tokens=MC_WORD_LIMITS.get(name, 1000) * 3,
                                     label=f"机械·第{num}章{name}")
         content = clean_text(content)
+        content = _param_gate(content, ple, num, update, f"第{num}章{name}参数对账")
         body, chapter_json = _extract_mech_chapter_output(content, name, num, machine_spec)
         body = _check_calculation_consistency(body, name, machine_spec, profile)
         # 章节检查点: 机械闸门冲突带反馈重写(修复半径=一章,最多1次)
@@ -1949,6 +1980,9 @@ def _generate_mechanical(profile: dict, update) -> str:
 
 def _generate_civil(profile: dict, update) -> str:
     """生成土木工程类论文"""
+    from ledger import build_param_ledger, params_block
+    ple = build_param_ledger(profile, "土木", update=update)
+
     update("正在生成大纲...", 3)
     outline = cv_get_chapter_outline(profile)
 
@@ -1973,7 +2007,8 @@ def _generate_civil(profile: dict, update) -> str:
         pct = 10 + int((idx + 0.5) / total_ch * 75)
         update(f"正在生成第{num}章 {name}...", pct)
         card = build_fact_card(acc, "土木")
-        prompt = cv_chapter_prompt(name, num, profile, outline) + card
+        prompt = (cv_chapter_prompt(name, num, profile, outline) + card
+                  + params_block(ple, f"第{num}章"))
         content = _call_llm_checked(prompt, max_tokens=CIV_WORD_LIMITS.get(name, 1000) * 2,
                                     label=f"土木·第{num}章{name}")
         content = clean_text(content)
@@ -1997,6 +2032,7 @@ def _generate_civil(profile: dict, update) -> str:
             if errs:
                 raise RuntimeError(f"土木第{num}章检查点重写后仍有冲突: {errs}")
         acc += f"\n第{num}章 {name}\n{content}"
+        content = _param_gate(content, ple, num, update, f"第{num}章{name}参数对账")
         chapters_content.append((name, content))
 
     update("正在生成参考文献...", 92)

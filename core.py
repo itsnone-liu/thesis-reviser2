@@ -3286,6 +3286,24 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
     if _registry.get("unbound_refs"):
         print(f"  ⚠ [图表registry] 引用无对应标签: {_registry['unbound_refs'][:6]}")
 
+    # 2026-11-27: 有图表却没有任何正文引用 → 在标签前补引用句, 消除"有图无引用"失配
+    from figure_registry import ensure_refs
+    _new_text, _added = ensure_refs(full_text, els, _registry)
+    if _added:
+        print(f"  [图表引用] 自动补齐 {len(_added)} 处未引用: {_added[:6]}")
+        full_text = _new_text
+        charts = tolerant_extract_charts(full_text)
+        tables = tolerant_extract_tables(full_text)
+        drawings = tolerant_extract_drawings(full_text)
+        els = ([(c["start_pos"], c["end_pos"], "chart", c) for c in charts]
+               + [(t["start_pos"], t["end_pos"], "table", t) for t in tables]
+               + [(d["start_pos"], d["end_pos"], "drawing", d) for d in drawings])
+        els.sort(key=lambda x: x[0])
+        _registry = build_registry(full_text, els)
+        # 位置已变, 图注编号表必须随新 registry 重取, 否则图注丢掉"图C-N"前缀
+        _fig_labels = _registry.get("labels", {})
+        _rs = registry_summary(_registry)
+
     parts, le = [], 0
     for s, e, t, d in els:
         if s > le:

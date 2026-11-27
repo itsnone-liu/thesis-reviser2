@@ -200,3 +200,104 @@ def repair_hint(issues: List[str], led: Dict[str, Any]) -> str:
             f"总体均值{(led['scales']['离职倾向']['均值'])}；系数 "
             + "、".join(f"{k}{v}" for k, v in (led['model']['coef'] or {}).items()) + "。\n"
             "只输出修改后的正文，不要解释。")
+
+# ============ 工程类专业参数台账（2026-11-27） ============
+# 设计/机械/土木不做问卷，但同样存在"同一参数跨章漂移"（层数、功率、尺寸在正文与图表里
+# 各写各的）。这三个专业原本只有 factcard 的散装参数锁，这里改成生成前冻结的台账，
+# 与 tabled 的口径一致：先定数，再逐章引用，段后对账。
+
+# 预设值取工程上自洽的常见量级(不是随机数)：机械按 4 极电机+减速器、土木按 6 层框架、
+# 设计按常规女装版型。题目里若显式给了对象参数，后续可由 profile 覆盖。
+PARAM_PRESETS = {
+    "机械": [("电机功率", 7.5, "kW"), ("主轴转速", 1440, "r/min"), ("夹紧力", 12000, "N"),
+             ("传动效率", 92, "%"), ("设计寿命", 12000, "h")],
+    "土木": [("地上层数", 6, "层"), ("标准层高", 3.3, "m"), ("总建筑面积", 8600, "m²"),
+             ("地基承载力", 160, "kPa"), ("总工期", 300, "天")],
+    "设计": [("衣长", 68, "cm"), ("胸围", 96, "cm"), ("肩宽", 40, "cm"),
+             ("面料克重", 220, "g/m²"), ("单件成本", 85, "元")],
+}
+
+# 物理/常识边界：越界即视为台账非法，不许进生成
+PARAM_RANGES = {
+    "电机功率": (0.5, 30), "主轴转速": (500, 6000), "夹紧力": (500, 60000), "传动效率": (60, 98), "设计寿命": (2000, 40000),
+    "地上层数": (1, 20), "标准层高": (2.6, 6.0), "总建筑面积": (500, 40000), "地基承载力": (80, 400), "总工期": (90, 720),
+    "衣长": (50, 90), "胸围": (70, 130), "肩宽": (30, 55), "面料克重": (100, 400), "单件成本": (30, 400),
+}
+
+
+def build_param_ledger(profile: Dict[str, Any], ptype: str, update=None) -> Dict[str, Any]:
+    """工程类专业参数台账：用预设的物理自洽值冻结，允许 profile 覆盖单项。"""
+    params = {}
+    overrides = profile.get("params") if isinstance(profile.get("params"), dict) else {}
+    for name, val, unit in PARAM_PRESETS.get(ptype, []):
+        v = overrides.get(name, val)
+        lo, hi = PARAM_RANGES.get(name, (1, 10 ** 6))
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = float(val)
+        if not (lo <= v <= hi):
+            if update:
+                update(f"参数{name}={v}超出合理范围[{lo},{hi}]，回退预设{val}", 6)
+            v = float(val)
+        params[name] = {"value": (int(v) if float(v).is_integer() else round(v, 2)), "unit": unit}
+    led = {"ptype": ptype, "params": params, "frozen": True}
+    led["hash"] = hashlib.sha256(json.dumps(led, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
+    return led
+
+
+def params_block(led: Dict[str, Any], chapter: str) -> str:
+    ps = led.get("params") or {}
+    if not ps:
+        return ""
+    lines = [f"\n\n【参数台账（唯一数值来源，禁止改写）】hash={led.get('hash')}"]
+    for name, p in ps.items():
+        lines.append(f"- {name} = {p['value']}{p['unit']}")
+    lines.append("- 硬性约束：正文与图表只能使用上述数值；换算式结果保留两位小数；不得引入台账以外的同类参数。")
+    return "\n".join(lines) + "\n"
+
+
+def audit_params(text: str, led: Dict[str, Any]) -> List[str]:
+    issues = []
+    for name, p in (led.get("params") or {}).items():
+        unit = re.escape(p["unit"])
+        pat = rf"{name}(?:约|为|是|取|达到|控制在|设计为)?\s*([\d.]+)\s*{unit}"
+        for m in re.finditer(pat, text):
+            got = _norm(m.group(1))
+            want = _norm(str(p["value"]))
+            if got != want and abs(float(got) - float(want)) > max(0.01, abs(float(want)) * 0.001):
+                issues.append(f"{name}写{got}{p['unit']}，台账为{want}{p['unit']}")
+    return issues
+
+
+def param_repair_hint(issues: List[str], led: Dict[str, Any]) -> str:
+    body = "；".join(issues[:6])
+    listing = "；".join(f"{k}={v['value']}{v['unit']}" for k, v in (led.get("params") or {}).items())
+    return (f"以下参数与全文台账冲突，只改包含这些参数的句子，其余文字与结构不动，不要新增内容：\n{body}\n"
+            f"台账：{listing}。\n只输出修改后的正文，不要解释。")
+
+
+def force_params(text: str, led: Dict[str, Any]) -> tuple:
+    """把正文里与该参数同名同单位的其它取值，确定性地改写为台账值。
+
+    台账是唯一事实源：正文写 "夹紧力为3000N" 而台账是 12000N 时，改正文而不是改台账。
+    只在参数名 30 字内、单位一致的上下文里替换，避免误伤计算式里的其它数值。
+    返回 (新文本, 改动处数)。
+    """
+    n = 0
+    out = text
+    for name, p in (led.get("params") or {}).items():
+        unit = re.escape(p["unit"])
+        want = _norm(str(p["value"]))
+        pat = re.compile(rf"({re.escape(name)}[^。；\n]{{0,30}}?)(\d+(?:\.\d+)?)(\s*{unit})")
+
+        def _sub(m):
+            nonlocal n
+            got = _norm(m.group(2))
+            if got == want:
+                return m.group(0)
+            n += 1
+            return f"{m.group(1)}{p['value']}{m.group(3)}"
+
+        out = pat.sub(_sub, out)
+    return out, n

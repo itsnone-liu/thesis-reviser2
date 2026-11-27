@@ -38,10 +38,12 @@ def build_registry(text: str, els) -> dict:
     body = _body_only(text)
     refs_ch = [(m.group(1), int(m.group(2)), int(m.group(3)))
                for m in _REF_CH.finditer(body)]
-    scheme = "chapter" if refs_ch else "sequential"
-
     # 章节边界: 每个位置 → 最近的前置章号
     heads = [(m.start(), int(m.group(1))) for m in _CH_HEAD.finditer(text)]
+
+    # 2026-11-27: 只要文档有"第N章"结构就用章节式编号——正文即使一处图表引用都没写,
+    # 也不能退回顺序编号(否则图注写成"图1"、正文/自报却按"图3-1"指称, 全数悬空)。
+    scheme = "chapter" if (refs_ch or heads) else "sequential"
 
     def chapter_of(pos: int) -> int:
         ch = 0
@@ -93,3 +95,34 @@ def registry_summary(reg: dict) -> str:
     return (f"编号方案={reg['scheme']} 图{len(reg['tag_labels']['图'])}"
             f"/表{len(reg['tag_labels']['表'])}"
             + (f" 未绑定{len(reg['unbound_refs'])}" if reg["unbound_refs"] else ""))
+
+
+def ensure_refs(text: str, els, reg: dict):
+    """为没有任何正文引用的图表标签补一句引用(插在标签前)。
+
+    只在章节式编号(scheme=chapter)下工作——顺序式编号由渲染端按出现顺序给号,
+    正文无法预先引用。返回 (new_text, 被补齐的标签列表)。
+    """
+    if not reg or reg.get("scheme") != "chapter":
+        return text, []
+    refs = {
+        "图": {(int(c), int(n)) for c, n in reg.get("body_refs", {}).get("图", [])},
+        "表": {(int(c), int(n)) for c, n in reg.get("body_refs", {}).get("表", [])},
+    }
+    inserts = []
+    for s, _e, kind, _payload in els:
+        base = "表" if kind == "table" else "图"
+        lab = reg["labels"].get(s)
+        if not lab or "-" not in str(lab):
+            continue
+        c, n = str(lab).split("-")
+        if (int(c), int(n)) in refs[base]:
+            continue
+        sentence = (f"相关数据如图{lab}所示。" if base == "图" else f"具体结果列于表{lab}。")
+        inserts.append((s, sentence, f"{base}{lab}"))
+    if not inserts:
+        return text, []
+    new = text
+    for pos, sentence, _lab in sorted(inserts, key=lambda x: -x[0]):
+        new = new[:pos] + sentence + new[pos:]
+    return new, [lab for _, _, lab in inserts]
