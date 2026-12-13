@@ -142,8 +142,19 @@ STRICT_OUTPUT_RULE = """【输出纪律 - 必须严格遵守】
    这类零信息量占位引用，程序会判定为不合格引用。
 """
 
+# 参考文献先行(T6): 章节 prompt 末尾注入"章节写作前已冻结"的真实文献清单。
+# 以前清单在全书写完后才生成, 各章 prompt 只有"[N]形式"的规则却看不到清单,
+# 产出正文 0 处标注; 这里以"一个常量 + 一个新参数"的形式补上清单, 不改动既有 prompt 文本。
+REF_INJECT_RULE = """
+【参考文献清单（正文引用请用 [N] 标注，N 为下列序号）】
+{refs}
+每条文献至少被引用一次；引用必须落在真正相关的论述句上，不要在段末机械堆标注，也不要引用与本章内容无关的文献。以上仅约束正文中的文献标注方式，不改变本章前述结构与输出格式要求。
+"""
+
+
 def build_chapter_prompt(chapter_name: str, chapter_num: int, profile: dict,
-                          chapter_outline: list, full_text: str = "") -> str:
+                          chapter_outline: list, full_text: str = "",
+                          refs_block: str = "") -> str:
     """构建土木工程单章的生成提示词"""
     title = profile.get("title", "")
     project_type = profile.get("project_type", "建筑与结构设计")
@@ -330,20 +341,23 @@ def build_chapter_prompt(chapter_name: str, chapter_num: int, profile: dict,
     }
 
     # 根据论文类型选择对应的提示词
+    # 参考文献先行: 每个分支返回的 prompt 末尾统一追加文献清单(空清单也有标注规则)
+    ref_tail = REF_INJECT_RULE.replace(
+        "{refs}", refs_block.strip() or "（清单见文末参考文献区，请按其序号标注）")
     if chapter_name == "工程概况":
-        return prompts["工程概况"]
+        return prompts["工程概况"] + ref_tail
     elif chapter_name == "建筑设计":
-        return prompts["建筑设计"]
+        return prompts["建筑设计"] + ref_tail
     elif chapter_name == "结构设计":
-        return prompts["结构设计"]
+        return prompts["结构设计"] + ref_tail
     elif chapter_name == "施工组织设计":
-        return prompts["施工组织设计"]
+        return prompts["施工组织设计"] + ref_tail
     elif chapter_name == "工程造价与成本控制":
-        return prompts["工程造价与成本控制"]
+        return prompts["工程造价与成本控制"] + ref_tail
     elif chapter_name == "质量管理与安全管理":
-        return prompts["质量管理与安全管理"]
+        return prompts["质量管理与安全管理"] + ref_tail
     elif chapter_name == "结论与展望":
-        return prompts["结论与展望"]
+        return prompts["结论与展望"] + ref_tail
     
     # 兜底
     dr = DRAWING_RULE if chapter_name in ["工程概况", "建筑设计", "结构设计", "结构计算", "施工组织设计"] else ""
@@ -353,7 +367,7 @@ def build_chapter_prompt(chapter_name: str, chapter_num: int, profile: dict,
 【字数限制】：{CIV_WORD_LIMITS.get(chapter_name, 1000)}字
 【输出要求】：纯文本段落
 
-{STRICT_OUTPUT_RULE}"""
+{STRICT_OUTPUT_RULE}""" + ref_tail
 
 
 def build_abstract_prompt(profile: dict) -> str:
