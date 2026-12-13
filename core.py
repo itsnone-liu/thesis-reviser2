@@ -1599,6 +1599,11 @@ def add_c(doc, ct: dict, chart_bytes: bytes, cn):
     source = ct.get("data_source", "")
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    try:
+        # 图注与图片不分页: 避免图注孤零零留在页底、图片翻到下一页
+        p_title.paragraph_format.keep_with_next = True
+    except Exception:
+        pass
     _cap = str(title)
     # 编号两种形态都要补"图"前缀: 章节式(cn 为 "5-1" 字符串)与顺序式(cn 为整数)。
     # 旧代码只认 str, 顺序编号下 cn 是 int → 图注退化成裸标题, 正文"如图1所示"与
@@ -2960,9 +2965,15 @@ def add_drawing_image(doc, drawing: dict, img_path: str, dn: int, skip_title: bo
     if not skip_title:
         p_title = doc.add_paragraph()
         p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        try:
+            # 图注与图片不分页(设计图常占大半页, 否则图注孤悬页底)
+            p_title.paragraph_format.keep_with_next = True
+        except Exception:
+            pass
         _cap = str(title)
-        # registry章节式编号(dn形如"5-1"字符串): 正文引"图5-1"时图注必须带编号
-        if isinstance(dn, str) and "-" in dn and not re.match(r'^图\s?\d{1,2}[-–]\d{1,3}', _cap):
+        # 图注必须带编号才能与正文"如图5-1"对账：registry 章节式给 "5-1"(str)、
+        # 顺序式给整数，两种都要补"图"字头；title 已自带编号时不重复加。
+        if dn is not None and not re.match(r'^图\s?\d{1,2}(?:[-–—]\d{1,3})?', _cap):
             _cap = f"图{dn} {_cap}"
         r = p_title.add_run(_cap)
         set_run_font(r, "宋体", 10, bold=True)

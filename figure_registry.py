@@ -98,7 +98,10 @@ def build_registry(text: str, els) -> dict:
 
     # 2026-11-27: 只要文档有"第N章"结构就用章节式编号——正文即使一处图表引用都没写,
     # 也不能退回顺序编号(否则图注写成"图1"、正文/自报却按"图3-1"指称, 全数悬空)。
-    scheme = "chapter" if (refs_ch or heads) else "sequential"
+    # 202612批次: FIGURE_SCHEME=chapter 允许强制章节式(与学院模板 图3-1/表3-1 一致)。
+    import os as _os
+    _force = _os.getenv("FIGURE_SCHEME", "").strip().lower() == "chapter"
+    scheme = "chapter" if (refs_ch or heads or _force) else "sequential"
 
     def chapter_of(pos: int) -> int:
         ch = 0
