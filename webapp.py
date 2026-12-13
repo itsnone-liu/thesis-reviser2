@@ -33,6 +33,7 @@ from pydantic import BaseModel
 from generator import generate
 from renderer import render
 from audit_final import audit_docx_only
+import quality_gate
 import caselib
 from law_pilot import polish_title, polish_title_t2, law_audit
 from profile import generate_profile
@@ -45,6 +46,13 @@ COOKIE = "thesis_sid"
 # 不限制每日生成次数；仅保留全局单任务并行保护。
 TASK_Q: queue.Queue[str] = queue.Queue()
 STOP = object()
+# 任务终态约定（tasks.status）:
+#   queue/running/waiting_quota  进行中
+#   done                         已通过质量闸门并交付（可下载）
+#   blocked_quality              已渲染但质量闸门未通过：保留现场文件，不提供成品下载
+#   error                        生成失败（含配额以外的异常）
+#   interrupted                  服务重启中断
+STATUS_BLOCKED_QUALITY = "blocked_quality"
 
 
 def now(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -56,6 +64,8 @@ def db():
     return c
 
 def init_db():
+    # tasks.status 取值见文件头 STATUS_BLOCKED_QUALITY 处的约定；blocked_quality
+    # 是新增终态，与 error 分开是为了让前端能显示"质量未通过"而不是"生成失败"。
     with db() as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS users(
@@ -309,6 +319,51 @@ def _normalize_civil_numbering(txt: str) -> str:
 def run_generation(tid, profile, ptype, cover):
     folder = OUT / str(profile.get("user_id", "0")) / tid; folder.mkdir(parents=True, exist_ok=True)
     def progress(msg, pct): update_task(tid, message=msg, progress=int(pct))
+    quote = {}  # 渲染子进程回报的生图额度告警（要并进 audit_json）
+
+    def render_in_subprocess(txt_file, docx_file, paper_type, cover_info, drawing_folder, cb):
+        """渲染仍走独立子进程：3.8G 小机上渲染峰值不能留在生成进程里。
+
+        质量闸门每修一轮都要重渲染，所以这里是"一次调用一个子进程、用完即退"，
+        绝不在渲染进程内部再 fork——进程模型与原来保持一致，只是调用次数变多。
+        """
+        spec = folder / "render_spec.json"
+        spec.write_text(json.dumps({"txt": str(txt_file), "docx": str(docx_file),
+                                    "ptype": paper_type,
+                                    "cover": cover_info if paper_type == "法学" else None},
+                                   ensure_ascii=False), encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, str(ROOT / "render_task.py"), str(spec)],
+                                cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # 渲染挂死兜底：质量闸门的单轮超时是"软截止"（不能在步骤中途杀线程），
+        # 真正能兜住 LibreOffice/matplotlib 卡死的只有子进程。180 秒≈正常渲染的3-6倍。
+        killer = threading.Timer(180, proc.kill)
+        killer.start()
+        tail = []  # 子进程的非 JSON 输出（traceback），失败时带进报错便于定位
+        for line in proc.stdout:
+            line = (line or "").rstrip()
+            parsed = False
+            try:
+                event = json.loads(line)
+                parsed = True
+                if event.get("message"):
+                    cb(event["message"], event.get("progress", 90))
+                if event.get("done"):
+                    done_audit = event.get("audit") or {}
+                    if done_audit.get("image_quota_exhausted"):
+                        quote["image_quota_exhausted"] = done_audit["image_quota_exhausted"]
+            except Exception:
+                pass
+            if not parsed and line:
+                tail = (tail + [line])[-3:]
+        try:
+            rc = proc.wait()
+        finally:
+            killer.cancel()
+        if rc != 0:
+            detail = " | ".join(tail)[-300:]
+            raise RuntimeError(f"独立渲染进程失败(rc={rc})" + (f"：{detail}" if detail else ""))
+        if not Path(docx_file).exists():
+            raise RuntimeError("独立渲染进程未产出 docx")
     update_task(tid, status="running", started_at=now(), message="开始生成", progress=1)
     try:
         txt = generate(profile, ptype, progress)
@@ -318,24 +373,60 @@ def run_generation(tid, profile, ptype, cover):
             txt = _ensure_civil_references(txt)
         txtpath = folder / "00_完整论文.txt"; txtpath.write_text(txt, encoding="utf-8")
         docx = folder / "论文终稿.docx"
-        # 将高峰内存的渲染/审计放入独立进程；正文生成进程退出后由OS回收其全部内存。
-        spec = folder / "render_spec.json"
-        spec.write_text(json.dumps({"txt":str(txtpath),"docx":str(docx),"ptype":ptype,"cover":cover if ptype == "法学" else None},ensure_ascii=False),encoding="utf-8")
-        proc = subprocess.Popen([sys.executable, str(ROOT / "render_task.py"), str(spec)], cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        audit = None
-        for line in proc.stdout:
+        # 审计不过先修复再交付：闸门内部完成 审计→修复→重渲染→复审，
+        # 只有最终仍不通过才落到 blocked_quality（现场文件保留、成品不给下载）。
+        gate = quality_gate.audit_and_repair_until_pass(
+            str(txtpath), str(docx), ptype, cover=cover,
+            max_rounds=3, update=progress, render_fn=render_in_subprocess)
+        audit = gate.get("audit") or {}
+        audit.update({"rounds": gate.get("rounds", 0),
+                      "repaired": gate.get("repaired") or [],
+                      "unrepairable": gate.get("unrepairable") or [],
+                      "final_problems": gate.get("final_problems") or []})
+        audit.setdefault("checked", {})
+        if quote.get("image_quota_exhausted"):
+            audit["image_quota_exhausted"] = quote["image_quota_exhausted"]
+        # 交付的 txt 必须与 docx 同源：闸门把修复结果写在 docx 旁，通过后回写正本
+        if gate.get("passed"):
             try:
-                event = json.loads(line)
-                if event.get("message"): progress(event["message"], event.get("progress", 90))
-                if event.get("done"): audit = event["audit"]
-            except Exception: pass
-        rc = proc.wait()
-        if rc != 0 or audit is None: raise RuntimeError(f"独立渲染进程失败(rc={rc})")
+                fixed = Path(gate.get("txt_path") or "")
+                if fixed.is_file():
+                    txt = fixed.read_text(encoding="utf-8")
+                    txtpath.write_text(txt, encoding="utf-8")
+            except OSError as exc:
+                print(f"[WARN] 修复后正文回写失败: {exc}")
         if ptype == "法学":
             cases = profile.get("cluster") or ([profile.get("case")] if profile.get("case") else [])
             audit["law"] = law_audit(txt, cases)
+        if not gate.get("passed"):
+            problems = "；".join(str(p.get("detail")) for p in (gate.get("final_problems") or [])[:6]) \
+                or str(gate.get("verdict"))
+            reasons = "；".join(f"{u.get('detail')}：{u.get('reason')}"
+                               for u in (gate.get("unrepairable") or [])[:6])
+            # 渲染失败是基础设施故障（不是"质量不达标"），仍然落到 error；
+            # 其余未通过才是 blocked_quality（质量未通过）。
+            if any(str(p.get("detail") or "").startswith("渲染失败")
+                   for p in (gate.get("final_problems") or [])):
+                update_task(tid, status="error", progress=100,
+                            message=f"生成失败：{problems}",
+                            error=reasons or "渲染未通过，已保留现场文件",
+                            audit_json=json.dumps(audit, ensure_ascii=False), finished_at=now())
+                return
+            # 现场文件（txt/docx/渲染回执）都留在 folder 供排查；但 files_json 不放成品，
+            # 否则用户能下载到未通过质量闸门的 docx。
+            update_task(tid, status=STATUS_BLOCKED_QUALITY, progress=100,
+                        message=f"质量检查未通过：{problems}",
+                        error=reasons or "质量检查未通过，且没有可自动修复的项",
+                        audit_json=json.dumps(audit, ensure_ascii=False), finished_at=now())
+            return
         files = [str(txtpath.relative_to(folder)), str(docx.relative_to(folder))]
-        update_task(tid, status="done", progress=100, message="生成完成，审计已完成", files_json=json.dumps(files, ensure_ascii=False), audit_json=json.dumps(audit, ensure_ascii=False), finished_at=now())
+        n_fixed = len(gate.get("repaired") or [])
+        msg = "生成完成，审计已完成"
+        if gate.get("rounds"):
+            msg += f"（修复{gate.get('rounds')}轮，自动修复{n_fixed}项）"
+        update_task(tid, status="done", progress=100, message=msg,
+                    files_json=json.dumps(files, ensure_ascii=False),
+                    audit_json=json.dumps(audit, ensure_ascii=False), finished_at=now())
     except Exception as e:
         if is_quota_error(e):
             update_task(tid, status="waiting_quota", message="百炼配额达到5小时上限，等待重置后重试", error=str(e))
@@ -575,8 +666,8 @@ function login(){ $('app').innerHTML='<section><h2>登录 / 注册</h2><input id
 async function doLogin(){try{let d=await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:un.value,password:pw.value})});location='/'}catch(e){msg.textContent=e.message;msg.className='err'}}
 async function doReg(){try{await api('/api/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:un.value,password:pw.value})});msg.textContent='注册成功，请登录'}catch(e){msg.textContent=e.message;msg.className='err'}}
 function esc(s){return String(s??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]))}
-function statusText(t){let m={queue:'等待生成',running:'正在生成',waiting_quota:'等待模型额度恢复',done:'已完成',error:'生成失败',interrupted:'已中断'};return m[t]||t}
-function taskCard(t){let files=(t.files||[]).map(f=>'<a class="download" href="/download/'+encodeURIComponent(t.id)+'/'+encodeURIComponent(f)+'" target="_blank">下载 '+(f.endsWith('.docx')?'DOCX':'TXT')+'</a>').join(' ');let audit=t.audit||{};let warn=(audit.problems||[]).filter(x=>String(x).includes('⚠️')).join('；');return '<article class="task"><div class="task-head"><b>'+esc(t.paper_type)+'论文</b><span class="badge '+esc(t.status)+'">'+statusText(t.status)+'</span></div><p class="task-title">'+esc(t.title||'未填写题目')+'</p><div class="progress"><i style="width:'+Math.max(0,Math.min(100,t.progress||0))+'%"></i></div><p class="task-msg">'+esc(t.message||'等待开始')+'（'+(t.progress||0)+'%）</p>'+(t.error?'<p class="err">原因：'+esc(t.error)+'</p>':'')+(warn?'<p class="warn">'+esc(warn)+'</p>':'')+(files?'<div class="downloads">'+files+'</div>':'')+'<small>创建时间：'+esc(t.created_at||'')+'</small></article>'}
+function statusText(t){let m={queue:'等待生成',running:'正在生成',waiting_quota:'等待模型额度恢复',done:'已完成',error:'生成失败',interrupted:'已中断',blocked_quality:'质量未通过'};return m[t]||t}
+function taskCard(t){let files=(t.files||[]).map(f=>'<a class="download" href="/download/'+encodeURIComponent(t.id)+'/'+encodeURIComponent(f)+'" target="_blank">下载 '+(f.endsWith('.docx')?'DOCX':'TXT')+'</a>').join(' ');let audit=t.audit||{};let warn=(audit.problems||[]).filter(x=>String(x).includes('⚠️')).join('；');return '<article class="task"><div class="task-head"><b>'+esc(t.paper_type)+'论文</b><span class="badge '+esc(t.status)+'">'+statusText(t.status)+'</span></div><p class="task-title">'+esc(t.title||'未填写题目')+'</p><div class="progress"><i style="width:'+Math.max(0,Math.min(100,t.progress||0))+'%"></i></div><p class="task-msg">'+esc(t.message||'等待开始')+'（'+(t.progress||0)+'%）</p>'+(t.error?'<p class="err">原因：'+esc(t.error)+'</p>':'')+(warn?'<p class="warn">'+esc(warn)+'</p>':'')+((audit.repaired||[]).length?'<p class="ok">已自动修复 '+audit.repaired.length+' 项</p>':'')+(files?'<div class="downloads">'+files+'</div>':'')+'<small>创建时间：'+esc(t.created_at||'')+'</small></article>'}
 async function home(){try{let m=await api('/api/me'),d=await api('/api/tasks');$('app').innerHTML='<h1>个人论文工作台</h1><p>当前用户：'+esc(m.username)+'　角色：'+esc(m.role)+'</p><div class="grid"><button class="major" onclick="simple(\'管理\')">📊<strong>经管论文</strong></button><button class="major" onclick="simple(\'设计\')">🎨<strong>设计论文</strong></button><button class="major" onclick="simple(\'机械\')">⚙️<strong>机械论文</strong></button><button class="major" onclick="simple(\'土木\')">🏗️<strong>土木论文</strong></button><a class="major" href="/law">⚖️<strong>法学论文</strong></a></div><section><h3>我的任务</h3><p class="muted">历史任务会保留；生成完成后可下载 TXT 和 DOCX。</p><div id="tasks">'+(d.tasks.length?d.tasks.map(taskCard).join(''):'<p class="muted">暂无任务</p>')+'</div></section>'}catch(e){login()}}
 async function law(){try{await api('/api/me')}catch(e){return login()}$('app').innerHTML='<h1>法学智能出题</h1><section><select id="mode"><option value="mix">系统推荐</option><option value="T1">案例分析型</option><option value="T2">规范分析型</option></select><input id="domain" placeholder="可选法律领域，如劳动法"><button onclick="topics()">生成候选题目</button></section><section id="choices"></section>'}
 async function topics(){try{let d=await api('/api/law/topics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:mode.value,domain:domain.value})});choices.innerHTML='<h3>请选择题目</h3>'+d.topics.map((x,i)=>'<div class="card"><b>'+x.title+'</b><p>'+x.law_type+'｜'+x.domain+'<br>'+x.case_names.join('、')+'</p><button onclick="confirmLaw(\''+d.topic_id+'\','+i+')">确认此题</button></div>').join('')}catch(e){choices.innerHTML='<p class=err>'+e.message+'</p>'}}
