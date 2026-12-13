@@ -26,7 +26,26 @@ import time
 
 # 单轮软超时（秒）。渲染/LLM 都是同步阻塞调用，进程内无法强杀；这里在每一步
 # 前后检查截止时间，到点就不再进入下一步与下一轮，保证整体一定能退出并回报原因。
+# 2026-12-14：固定 180 秒不足 —— 一轮里含一次完整渲染（设计/机械/土木要调外部
+# 生图 API，单张约 60 秒），180 秒会在渲染中途把后续修复步骤全部跳过。
+# 改为按图纸数量估算，与 webapp 的子进程超时口径保持一致。
 ROUND_TIMEOUT = 180
+# 图纸类渲染的额外时间预算（秒/张）。
+ROUND_TIMEOUT_PER_DRAWING = 90
+# 排版与审计的固定预算（秒）。
+ROUND_TIMEOUT_BASE = 240
+
+
+def round_timeout_for(txt: str) -> int:
+    """按论文里的图纸数量估算单轮预算。
+
+    图纸多 → 渲染慢 → 单轮预算必须跟着涨，否则闸门会在渲染中途放弃修复，
+    把"还能修"的问题误判成"修不好"。
+    """
+    n = 0
+    if txt:
+        n = txt.count("<drawing") + txt.count("<graphic")
+    return max(ROUND_TIMEOUT, ROUND_TIMEOUT_BASE + ROUND_TIMEOUT_PER_DRAWING * n)
 # 单次 LLM 修复的 token 上限：修复轮不该跟正文生成抢订阅窗口的配额。
 LLM_MAX_TOKENS = 1200
 # 一次闸门最多调几次 LLM（摘要定向返修 / 表格定向重排各一套预算），
@@ -80,7 +99,7 @@ def audit_and_repair_until_pass(txt_path, docx_path, ptype, cover=None,
     prev = None  # 上一轮的 (hard 数, 总问题数), 用于收敛判定
 
     for r in range(max_rounds + 1):
-        deadline = time.monotonic() + ROUND_TIMEOUT
+        deadline = time.monotonic() + round_timeout_for(txt)
         audit, receipt, rendered = _audit_once(txt, work_txt, docx_path, ptype, cover,
                                                update, render_fn, r, max_rounds,
                                                declared=declared)
@@ -468,7 +487,8 @@ def _repair(txt, probs, ptype, state, update, deadline, receipt, ledger_obj):
 
     for name, fn in steps:
         if _out_of_time(deadline):
-            urs.append(_un("timeout", "单轮超时", f"单轮超过{ROUND_TIMEOUT}秒，{name} 及后续修复未执行"))
+            urs.append(_un("timeout", "单轮超时",
+                           f"单轮超过预算（按图纸数估算），{name} 及后续修复未执行"))
             break
         try:
             new, a, u = fn(cur)

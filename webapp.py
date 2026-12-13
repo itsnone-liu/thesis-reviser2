@@ -501,8 +501,19 @@ def run_generation(tid, profile, ptype, cover):
         proc = subprocess.Popen([sys.executable, str(ROOT / "render_task.py"), str(spec)],
                                 cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         # 渲染挂死兜底：质量闸门的单轮超时是"软截止"（不能在步骤中途杀线程），
-        # 真正能兜住 LibreOffice/matplotlib 卡死的只有子进程。180 秒≈正常渲染的3-6倍。
-        killer = threading.Timer(180, proc.kill)
+        # 真正能兜住 LibreOffice/matplotlib 卡死的只有子进程。
+        # 2026-12-14 实测修正：固定 180 秒会误杀设计/机械/土木论文 —— 它们要调
+        # 外部生图 API（单张约 60 秒，5 张就是 5 分钟），子进程被 SIGKILL(rc=-9)
+        # 表现为"渲染失败"，用户拿到的是生成失败而不是论文。改为按图纸数量估算：
+        # 每张图 90 秒 + 排版固定 120 秒，下限 300 秒。
+        _n_draw = 0
+        try:
+            _t = Path(txt_file).read_text(encoding="utf-8", errors="ignore")
+            _n_draw = _t.count("<drawing") + _t.count("<graphic")
+        except OSError:
+            pass
+        _render_timeout = max(300, 120 + 90 * _n_draw)
+        killer = threading.Timer(_render_timeout, proc.kill)
         killer.start()
         tail = []  # 子进程的非 JSON 输出（traceback），失败时带进报错便于定位
         for line in proc.stdout:
