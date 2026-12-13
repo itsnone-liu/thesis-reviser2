@@ -47,7 +47,10 @@ def build_chapter_prompt(title: str, case: dict, chapter: str, seq: int,
 - 法学书面语, 三段论/要件式论证, 禁止口语化;
 - 输出纯正文(不要章标题行, 不要markdown符号)。
 
-{REF_RULE}"""
+{REF_RULE}
+- 正文引用文献必须写 [N] 形式；每条文献至少被引用一次；不得出现未被引用的文献条目。
+- 不得在当前章内写"第N章"来引用本章自身；应统一使用"本章"指代。
+"""
 
 def build_abstract_prompt(title: str, case: dict) -> str:
     return f"""你是法学本科毕业论文写作者。论文题目: 《{title}》。
@@ -93,7 +96,11 @@ def build_chapter_prompt_t2(title: str, cluster: list, chapter: str, seq: int,
 - 字数{word_limit}字左右(上限{int(word_limit * LAW_SOFT_MAX_RATIO)}字);
 - 法学书面语, 三段论/要件式论证, 禁止口语化;
 - 案号/当事人/裁判结果只准引用素材并标注来源;
-- 输出纯正文(不要章标题行, 不要markdown符号)。"""
+- 输出纯正文(不要章标题行, 不要markdown符号)。
+
+- 正文引用文献必须写 [N] 形式；每条文献至少被引用一次；不得出现未被引用的文献条目。
+- 不得在当前章内写"第N章"来引用本章自身；应统一使用"本章"指代。
+"""
 
 # ── 参考文献: 确定性真实清单(禁止LLM生成) ────────────────────────────
 def build_references(case: dict) -> list:

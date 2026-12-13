@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------- 模式表
 # 与麦片 review/audit_principles.py 的 D9 保持同源，避免"生成能过、审核不过"。
@@ -156,7 +156,10 @@ def _norm(v: str) -> str:
 
 
 def audit_numbers(text: str, led: Dict[str, Any]) -> List[str]:
-    """段后对账：文本里出现的核心统计量必须与台账一致（容忍四舍五入等值）。"""
+    """段后对账：文本里出现的核心统计量必须与台账一致（容忍四舍五入等值）。
+
+    保留原有 6 个 METRIC_PATTERNS（regress.py 依赖），额外增加通用指标台账校验。
+    """
     issues: List[str] = []
     st = led.get("study", {})
     expect = {
@@ -189,6 +192,11 @@ def audit_numbers(text: str, led: Dict[str, Any]) -> List[str]:
                 if val != _norm(str(v)):
                     issues.append(f"{k}标准化系数写{val}，台账为{_norm(str(v))}")
                 break
+
+    # 通用指标台账扩展：追加经营/人力指标校验
+    if led.get("metrics"):
+        issues += audit_metric_numbers(text, led)
+
     return issues
 
 
@@ -407,3 +415,414 @@ def force_survey(text: str, led: Dict[str, Any]) -> tuple:
 
         out = re.sub(pat, _sub2, out)
     return out, n
+
+
+# ============ 通用指标台账（2026-12 T3） ============
+# 公司经营与人力指标（计划招聘人数、完成率、流失率、招聘成本、周期等）
+# 不在旧的固定 METRIC_PATTERNS 覆盖范围内，导致同一指标跨章漂移无人发现。
+
+def build_metric_ledger(profile: Dict[str, Any], ptype: str,
+                        llm_call=None) -> Dict[str, Any]:
+    """构建通用指标台账：LLM 产出自洽指标表，冻结为唯一数字来源。
+
+    指标覆盖：招聘计划/完成/流失/成本/周期、薪酬、培训等经营与人力指标。
+    """
+    seed = f"{profile.get('title','')}|{profile.get('company','')}|metrics"
+    # 确定性兜底：稳定伪随机，同一题目同一套数
+    def _si(seed: str, lo: int, hi: int) -> int:
+        h = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8], 16)
+        return lo + h % (hi - lo + 1)
+
+    # 默认指标表（确定性兜底）
+    default_metrics = [
+        {"name": "计划招聘人数", "unit": "人",
+         "values": {"2022年": _si(seed + "plan22", 110, 130),
+                    "2023年": _si(seed + "plan23", 120, 145),
+                    "2024年": _si(seed + "plan24", 135, 160)}},
+        {"name": "实际到岗人数", "unit": "人",
+         "values": {"2022年": _si(seed + "arr22", 85, 110),
+                    "2023年": _si(seed + "arr23", 95, 120),
+                    "2024年": _si(seed + "arr24", 95, 130)}},
+        {"name": "计划完成率", "unit": "%",
+         "values": {"2022年": round(_si(seed + "c22", 820, 920) / 10, 1),
+                    "2023年": round(_si(seed + "c23", 800, 900) / 10, 1),
+                    "2024年": round(_si(seed + "c24", 750, 860) / 10, 1)}},
+        {"name": "员工流失率", "unit": "%",
+         "values": {"2022年": round(_si(seed + "t22", 120, 220) / 10, 1),
+                    "2023年": round(_si(seed + "t23", 150, 250) / 10, 1),
+                    "2024年": round(_si(seed + "t24", 180, 300) / 10, 1)}},
+        {"name": "人均招聘成本", "unit": "元",
+         "values": {"2022年": _si(seed + "cost22", 2500, 4000),
+                    "2023年": _si(seed + "cost23", 2800, 4500),
+                    "2024年": _si(seed + "cost24", 3200, 5000)}},
+        {"name": "平均招聘周期", "unit": "天",
+         "values": {"2022年": _si(seed + "cyc22", 28, 42),
+                    "2023年": _si(seed + "cyc23", 30, 45),
+                    "2024年": _si(seed + "cyc24", 32, 48)}},
+    ]
+    led = {"metrics": default_metrics, "frozen": True}
+
+    if llm_call is not None:
+        prompt = f"""你是人力资源管理数据专家。为论文《{profile.get('title','')}》(研究对象: {profile.get('company','')})确定一套自洽的公司经营与人力指标数据。
+要求：
+① 同名指标全篇唯一值，年份维度统一（2022/2023/2024年）；
+② 指标名用规范表述（如"计划招聘人数""实际到岗人数""计划完成率"等）；
+③ 数值自洽：计划完成率 = 实际到岗人数/计划招聘人数×100%，流失率逐年递增合理；
+④ 只输出JSON，字段如下：
+{{"指标":[{{"name":"计划招聘人数","unit":"人","values":{{"2022年":120,"2023年":135,"2024年":148}}}}]}}"""
+        try:
+            raw = llm_call(prompt, 800)
+            m = re.search(r"\{.*\}", raw or "", re.S)
+            if m:
+                cand = json.loads(m.group(0))
+                if isinstance(cand.get("指标"), list) and len(cand["指标"]) >= 2:
+                    merged = []
+                    for item in cand["指标"]:
+                        if isinstance(item, dict) and "name" in item:
+                            merged.append(item)
+                    if merged:
+                        led["metrics"] = merged
+                        led["llm"] = True
+        except Exception:
+            pass  # LLM 失败退回确定性兜底
+
+    errs = validate_metric_ledger(led)
+    if errs:
+        led["rejected"] = errs
+        led["metrics"] = default_metrics  # 退回确定性兜底
+        led["llm"] = False
+
+    led["hash"] = hashlib.sha256(
+        json.dumps(led, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()[:12]
+    return led
+
+
+def validate_metric_ledger(led: Dict[str, Any]) -> List[str]:
+    """校验通用指标台账合法性：同名唯一、单位一致、数值合理。"""
+    errs: List[str] = []
+    metrics = led.get("metrics") or []
+    seen: Dict[str, dict] = {}
+    for m in metrics:
+        name = (m.get("name") or "").strip()
+        if not name:
+            errs.append("指标名为空")
+            continue
+        if name in seen:
+            errs.append(f"同名指标'{name}'重复定义")
+            continue
+        seen[name] = m
+        unit = m.get("unit", "")
+        values = m.get("values") or {}
+        if not isinstance(values, dict) or not values:
+            errs.append(f"指标'{name}'缺少逐年数值")
+        for y, v in values.items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                errs.append(f"指标'{name}'{y}值非法: {v}")
+                continue
+            if unit == "%" and not (0 <= fv <= 200):
+                errs.append(f"指标'{name}'{y}={fv}%超出合理范围[0,200]")
+    return errs
+
+
+def metrics_block(led: Dict[str, Any], chapter: str) -> str:
+    """按章注入指标台账切片（与 ledger_block 同风格）。"""
+    metrics = led.get("metrics") or []
+    if not metrics:
+        return ""
+    lines = [f"\n\n【指标台账（唯一数字来源，禁止改写、禁止自行发明）】hash={led.get('hash')}"]
+    for m in metrics:
+        name = m.get("name", "")
+        unit = m.get("unit", "")
+        vals = m.get("values") or {}
+        val_str = "，".join(f"{y}{v}{unit}" for y, v in vals.items())
+        lines.append(f"- {name} = {val_str}")
+    lines.append("- 硬性约束：本章只能引用上述指标数值；不得引入台账以外的指标名或数值。")
+    return "\n".join(lines) + "\n"
+
+
+def audit_metric_numbers(text: str, led: Dict[str, Any]) -> List[str]:
+    """审核正文中的指标数值是否与通用指标台账一致。
+
+    对台账中每个指标名，在正文中搜索 "指标名+数字" 模式，与台账值比对。
+    """
+    issues: List[str] = []
+    metrics = led.get("metrics") or []
+    if not metrics:
+        return issues
+
+    for m in metrics:
+        name = m.get("name", "")
+        unit = m.get("unit", "")
+        values = m.get("values") or {}
+        if not name or not values:
+            continue
+
+        # 为每个指标构建正则：指标名后紧跟数值（可选单位）
+        pat = rf"{re.escape(name)}(?:约|为|是|达|达到|仅为)?\s*([\d.]+)\s*(?:{re.escape(unit)})?"
+        for m2 in re.finditer(pat, text):
+            got = _norm(m2.group(1))
+            # 核对是否匹配台账中任一年份的值
+            matched = False
+            for y, want in values.items():
+                want_str = _norm(str(want))
+                if got == want_str or abs(float(got) - float(want_str)) < 0.01:
+                    matched = True
+                    break
+            if not matched:
+                issues.append(f"指标'{name}'正文写{got}{unit}，台账无此值（台账值：{values}）")
+
+    return issues
+
+
+# ----------------------------------------------------------------
+# 表格数据与台账/正文对账（T3 #4）
+def audit_table_data(matrix: List[List[str]], header: List[str],
+                     text: str, led: Optional[Dict[str, Any]] = None) -> List[str]:
+    """检查表格中每个数值是否有台账或正文依据。
+
+    当 led 非空时，表格中的百分比与关键指标值必须能在台账或正文中找到。
+    返回问题列表。
+    """
+    issues: List[str] = []
+    if not matrix or not header:
+        return issues
+
+    # 收集正文中出现的所有数值（用于"无台账时正文对账"）
+    text_numbers = set()
+    for m in re.finditer(r"([\d]+(?:\.[\d]+)?)\s*(?:%|人|元|天|份|个|次|万|亿|千|百)?", text or ""):
+        n = _norm(m.group(1))
+        if n and len(n) >= 2:
+            text_numbers.add(n)
+
+    # 收集台账中所有数值
+    ledger_numbers: set = set()
+    if led and led.get("metrics"):
+        for m in led["metrics"]:
+            for y, v in (m.get("values") or {}).items():
+                ledger_numbers.add(_norm(str(v)))
+    if led and led.get("params"):
+        for name, p in led["params"].items():
+            ledger_numbers.add(_norm(str(p.get("value", ""))))
+    # 从旧式台账也收集
+    if led and led.get("study"):
+        for k in ("发放", "有效", "有效率"):
+            v = led["study"].get(k)
+            if v is not None:
+                ledger_numbers.add(_norm(str(v)))
+
+    for i, row in enumerate(matrix):
+        for j, cell in enumerate(row):
+            c = (cell or "").strip()
+            # 提取数值
+            nums = re.findall(r"([\d]+(?:\.[\d]+)?)", c)
+            for raw_n in nums:
+                n = _norm(raw_n)
+                if not n or len(n) < 2:
+                    continue
+                # 在正文或台账中查找
+                found = n in text_numbers or n in ledger_numbers
+                if not found and ledger_numbers:
+                    issues.append(f"表[{i+1},{j+1}]'{c[:20]}'中{n}未在台账/正文找到依据")
+
+    return issues[:10]  # 最多10条，避免刷屏
+
+
+# ----------------------------------------------------------------
+# 章节自指病句改写（T3 #6）
+_CH_RE = re.compile(r"第(\d+)章")
+
+
+def _chapter_of_pos(text: str, pos: int) -> Optional[int]:
+    """根据位置推断所在章节号（通过向前搜索最近的章标题）。"""
+    before = text[:pos]
+    # 找 "第N章" 标题
+    matches = list(re.finditer(r"^\s*第(\d+)章", before, re.M))
+    if matches:
+        return int(matches[-1].group(1))
+    # 备选：找 "第N章" 在正文中（非标题）
+    matches2 = list(re.finditer(r"第(\d+)章", before))
+    if matches2:
+        # 取最后一个（最近的）
+        return int(matches2[-1].group(1))
+    return None
+
+
+def fix_self_reference(text: str) -> str:
+    """检测并改写章节自指病句：若'第N章'指向当前所在章，改写为'本章'。
+
+    只改自指，不改跨章引用（如第5章里的'如第3章所述'）。
+    检测方法：向前搜索最近章标题，若'第N章'的N等于所在章号→改写。
+    """
+    # 先提取所有章标题位置
+    ch_positions: List[Tuple[int, int]] = []  # (pos, ch_num)
+    for m in re.finditer(r"^\s*第(\d+)章", text, re.M):
+        ch_positions.append((m.start(), int(m.group(1))))
+
+    if not ch_positions:
+        # 无明确章标题，不冒险改写
+        return text
+
+    # 对每个 "第N章" 出现判断是否自指
+    result = list(text)  # 字符列表，便于替换
+    # 从后往前替换，避免偏移问题
+    replacements = []
+    for m in re.finditer(r"第(\d+)章", text):
+        ch_num = int(m.group(1))
+        # 找到当前所在的章
+        cur_ch = None
+        for pos, cn in reversed(ch_positions):
+            if pos < m.start():
+                cur_ch = cn
+                break
+        if cur_ch is None:
+            # 在第一个章标题之前，保守不改
+            continue
+        if ch_num == cur_ch:
+            # 自指：检查上下文确定不是跨章引用
+            ctx_start = max(0, m.start() - 10)
+            ctx_end = min(len(text), m.end() + 10)
+            ctx = text[ctx_start:ctx_end]
+            # 如果周围有"如""参见""详见""根据"等跨章引用标记，不改
+            if re.search(r"如第\d+章|参见第\d+章|详见第\d+章|根据第\d+章", ctx):
+                continue
+            replacements.append((m.start(), m.end()))
+
+    # 从后往前替换
+    chars = list(text)
+    for start, end in reversed(replacements):
+        chars[start:end] = "本章"
+
+    return "".join(chars)
+
+
+# ----------------------------------------------------------------
+# 参考文献正文 [N] 标注校验（T3 #5）
+def validate_citations(text: str, n_refs: int) -> Dict[str, List[int]]:
+    """检查正文中 [N] 引用的覆盖情况。
+
+    返回 {"uncited": [未引用序号], "out_of_range": [越界序号]}。
+    n_refs 是参考文献条目总数。
+    """
+    if n_refs <= 0:
+        return {"uncited": [], "out_of_range": []}
+
+    cited = set()
+    out_of_range = []
+
+    # 匹配正文中的 [N]、[N,M]、[N-M]
+    for m in re.finditer(r"\[(\d+)(?:\s*[,，]\s*(\d+))*\]", text or ""):
+        for g in m.groups():
+            if g is None:
+                continue
+            n = int(g)
+            if 1 <= n <= n_refs:
+                cited.add(n)
+            else:
+                out_of_range.append(n)
+
+    # 也匹配单个数引用（如 "[1]" 出现在非行首）
+    for m in re.finditer(r"(?<!\n)\[(\d+)\]", text or ""):
+        n = int(m.group(1))
+        if 1 <= n <= n_refs:
+            cited.add(n)
+        elif n not in out_of_range:
+            out_of_range.append(n)
+
+    uncited = [i for i in range(1, n_refs + 1) if i not in cited]
+    return {"uncited": uncited, "out_of_range": sorted(set(out_of_range))}
+
+
+def citation_fix_hint(uncited: List[int]) -> str:
+    """生成补引提示，供 T4 修复轮调用。
+
+    把未引文献定向补到相关论述句上。
+    """
+    if not uncited:
+        return ""
+    nums = "、".join(f"[{n}]" for n in uncited[:5])
+    return (f"以下{len(uncited)}条参考文献在正文中未被引用，请将{nums}定向补入相关论述句末尾（静默改写，不改变其余内容）："
+            f"引用格式为句末加'[N]'。")
+
+
+# ----------------------------------------------------------------
+# 摘要三段式校验（T3 #7）
+_NEG_PAT = re.compile(r"(?:没有|缺乏|未|无|不|缺)\S{0,8}(?:方法|发现|结论|结果|表明|建议|启示)")
+
+_METHOD_KW = re.compile(r"方法|调查|问卷|访谈|案例|实验|对比|调研|抽样|量表|回归|建模")
+_FINDING_KW = re.compile(r"发现|表明|结果显示|数据显示|分析表明|揭示|呈现|反映|显著|相关")
+_CONCLUSION_KW = re.compile(r"结论|建议|因此|综上|据此|对策|启示|展望|提出|认为|应当")
+
+
+def validate_abstract(text: str, ptype: str = "管理") -> Dict[str, Any]:
+    """检查摘要是否覆盖三类信息：研究方法、主要发现、研究结论。
+
+    返回 {"ok": bool, "missing": ["研究方法"/"主要发现"/"研究结论"], "text_len": int}
+    排除否定语境："没有方法""缺乏发现""未得出结论"不计入。
+    """
+    result = {"ok": True, "missing": [], "text_len": len(text or "")}
+    if not text:
+        result["ok"] = False
+        result["missing"] = ["研究方法", "主要发现", "研究结论"]
+        return result
+
+    # 提取"摘要"之后的内容
+    abs_start = 0
+    m = re.search(r"摘\s*要\s*\n?", text)
+    if m:
+        abs_start = m.end()
+    abstract_body = text[abs_start:abs_start + 3000] if abs_start < len(text) else text[:3000]
+
+    # 去除否定语境后再检查
+    cleaned = _NEG_PAT.sub(" ", abstract_body)
+
+    if not _METHOD_KW.search(cleaned):
+        result["missing"].append("研究方法")
+    if not _FINDING_KW.search(cleaned):
+        result["missing"].append("主要发现")
+    if not _CONCLUSION_KW.search(cleaned):
+        result["missing"].append("研究结论")
+
+    result["ok"] = len(result["missing"]) == 0
+    return result
+
+
+# ----------------------------------------------------------------
+# 术语口径归一（T3 #8）
+def canonical_terms(led: Optional[Dict[str, Any]] = None,
+                    metrics: Optional[List[Dict[str, Any]]] = None) -> List[str]:
+    """检测同义异名指标并报出。
+
+    如'实际到岗人数'/'实际录用人数'应归一为同一指标名。
+    返回冲突列表。
+    """
+    conflicts: List[str] = []
+    items = metrics or (led.get("metrics") if led else []) or []
+    if not items:
+        return conflicts
+
+    # 提取所有指标名
+    names = [(m.get("name") or "").strip() for m in items if (m.get("name") or "").strip()]
+
+    # 同义异名检测规则（中文近义词对）
+    SYN_PAIRS = [
+        (r"实际到岗", r"实际录用"),
+        (r"计划招聘", r"预计招聘"),
+        (r"流失率", r"离职率"),
+        (r"招聘成本", r"人均招聘费用"),
+        (r"完成率", r"达标率"),
+        (r"到岗人数", r"入职人数"),
+        (r"招聘周期", r"招聘天数"),
+    ]
+
+    for i, a in enumerate(names):
+        for j, b in enumerate(names):
+            if j <= i:
+                continue
+            for pat_a, pat_b in SYN_PAIRS:
+                if (re.search(pat_a, a) and re.search(pat_b, b)):
+                    conflicts.append(f"疑似同义异名：'{a}' ↔ '{b}'")
+
+    return conflicts[:8]  # 最多8条
