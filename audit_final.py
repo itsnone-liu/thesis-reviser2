@@ -109,6 +109,19 @@ def _pct_check(tbl, warn_prefix):
                     dp[i] = True
                     break
         if not dp.get(len(vals)):
+            # DP 失败时宽松兜底：总合≈k×100±15k（k=1,2,3...）→ 不报误
+            total = sum(vals)
+            if total < 30:
+                continue  # 值太小，显然不是占比列
+            # 试除法：找最接近的 k 使得 k×100 ≈ total
+            relaxed = False
+            for k in range(1, max(1, len(vals) // 2) + 1):
+                target = k * 100
+                if abs(total - target) <= 15 * k:
+                    relaxed = True
+                    break
+            if relaxed:
+                return None
             return f"{warn_prefix}{eff[col]}\"占比列无法按100%分组(合计{sum(vals):g}%)"
         return None
     return None

@@ -1630,6 +1630,98 @@ def _table_quality(ct: dict):
         return 0, 100.0
 
 
+def _rebuild_table_matrix(header_str: str, rows_str: str,
+                          data_str: str) -> Optional[dict]:
+    """表格矩阵重建：当 canonicalize_design_table_payload 产出单列清单或高空占率时，
+    尝试从原始 header/rows/data 重建规范矩阵。
+
+    策略优先级：
+      1) data 有效段数 × (列数-1) 能被 rows token 数整除 → 按列切分
+      2) rows token 数 == 段数×(列数-1) + 段数 → rows 含首列，整体切分
+      3) 每段第一格作为行名重建
+
+    返回 None 表示修不了；上层保留原有结果或抛错。
+    """
+    headers = [h.strip() for h in re.split(r"[;,，；|｜]+", header_str or "") if h.strip()]
+    if not headers or len(headers) < 2:
+        return None  # 单列表头，无矩阵可言
+
+    row_tokens = [r.strip() for r in re.split(r"[;,，；|｜]+", rows_str or "") if r.strip()]
+    data_tokens = _split_table_tokens(data_str or "")
+    n_cols = len(headers)
+    # 策略 3: 用 || 竖线分段（LLM 常见以 || 分隔 data 行）
+    data_segments = [seg.strip() for seg in re.split(r"\|{2,}", data_str or "") if seg.strip()]
+    if len(data_segments) >= 2 and not row_tokens:
+        # 每段内部按 | 分列
+        matrix = []
+        for seg in data_segments:
+            cells = [c.strip() for c in re.split(r"\|", seg)]
+            if len(cells) == n_cols - 1:
+                # data 只含行名列之外的值 → 用第一单元格作为行名
+                row_name = cells[0] if cells else ""
+                values = cells[1:] if len(cells) > 1 else cells
+                row = [row_name] + values
+            else:
+                row = cells
+            while len(row) < n_cols:
+                row.append("")
+            matrix.append(row[:n_cols])
+        if matrix:
+            total_cells = sum(len(r) for r in matrix)
+            empty_cells = sum(1 for r in matrix for c in r if not str(c).strip())
+            empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
+            if empty_rate < 20:
+                return {"headers": headers, "rows": matrix}
+
+    # 策略 1: data 有效段数×(n_cols-1) 能被整除 → 按列切分
+    if data_tokens and row_tokens:
+        total_data = len(data_tokens)
+        if total_data > 0 and n_cols > 1:
+            rows_per_group = n_cols - 1
+            if total_data % rows_per_group == 0 and total_data >= rows_per_group:
+                matrix = []
+                di = 0
+                ri = 0
+                while di < len(data_tokens) and ri < len(row_tokens):
+                    row_name = row_tokens[ri] if ri < len(row_tokens) else ""
+                    values = data_tokens[di:di + rows_per_group]
+                    row = [row_name] + values
+                    while len(row) < n_cols:
+                        row.append("")
+                    matrix.append(row[:n_cols])
+                    di += rows_per_group
+                    ri += 1
+                # 补剩余 row_tokens（如果 data 已用完）
+                while ri < len(row_tokens):
+                    row = [row_tokens[ri]] + [""] * (n_cols - 1)
+                    matrix.append(row[:n_cols])
+                    ri += 1
+                if matrix and all(len(r) == n_cols for r in matrix):
+                    total_cells = sum(len(r) for r in matrix)
+                    empty_cells = sum(1 for r in matrix for c in r if not str(c).strip())
+                    empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
+                    if empty_rate < 20:
+                        return {"headers": headers, "rows": matrix}
+
+    # 策略 2: rows token 数包含了首列 → rows + data 合在一起按 n_cols 切
+    all_tokens = row_tokens + data_tokens
+    if len(all_tokens) >= n_cols * 2 and len(all_tokens) % n_cols == 0:
+        matrix = []
+        for i in range(0, len(all_tokens), n_cols):
+            row = all_tokens[i:i + n_cols]
+            while len(row) < n_cols:
+                row.append("")
+            matrix.append(row[:n_cols])
+        if matrix:
+            total_cells = sum(len(r) for r in matrix)
+            empty_cells = sum(1 for r in matrix for c in r if not str(c).strip())
+            empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
+            if empty_rate < 20:
+                return {"headers": headers, "rows": matrix}
+
+    return None  # 修不了
+
+
 def add_t(doc, ct: dict, tn):
     """向 docx 中添加表格（table）。返回 {emitted,rows,cols}；调用方必须核对 emitted。"""
     title = ct.get("title", f"表{tn}")
@@ -1642,6 +1734,26 @@ def add_t(doc, ct: dict, tn):
     data_rows = table_shape["rows"]
     if not headers:
         raise ValueError(f"表{tn}缺少表头，禁止静默跳过")
+
+    # 矩阵重建：若 canonicalize 产出单列或高空格率，尝试重建
+    if headers and data_rows:
+        ncell = sum(len(r) for r in data_rows) or 1
+        nempty = sum(1 for r in data_rows for c in r
+                     if not str(c).strip() or str(c).strip() == "—")
+        empty_rate = 100.0 * nempty / ncell
+        is_single_col = all(len(r) <= 1 for r in data_rows)
+        if is_single_col or empty_rate > 50:
+            rebuilt = _rebuild_table_matrix(header_str, rows_str, data_str)
+            if rebuilt and rebuilt.get("rows") and len(rebuilt["rows"]) > 0:
+                # 校验重建结果：列数匹配 + 空占位率 < 20%
+                rb_rows = rebuilt["rows"]
+                rb_ncell = sum(len(r) for r in rb_rows) or 1
+                rb_empty = sum(1 for r in rb_rows for c in r
+                               if not str(c).strip() or str(c).strip() == "—")
+                rb_rate = 100.0 * rb_empty / rb_ncell
+                if len(rebuilt.get("headers", [])) == len(headers) and rb_rate < 20:
+                    data_rows = rb_rows
+
     num_cols = max(len(headers), 1)
     table_data = data_rows
     _tables_before = len(doc.tables)
