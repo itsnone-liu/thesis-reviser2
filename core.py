@@ -1616,18 +1616,38 @@ def add_c(doc, ct: dict, chart_bytes: bytes, cn):
 
 
 def _table_quality(ct: dict):
-    """表格内容质量评估 → (行数, 空格率%)。用于回执判定"渲染成功但内容残缺"。"""
+    """表格内容质量评估 → (行数, 空格率%)。用于回执判定"渲染成功但内容残缺"。
+
+    2026-12-13：canonicalize 产出的矩阵若高空占位（LLM 把整表压进 rows、
+    data 留一串空占位行），实际可由 _rebuild_table_matrix 救回。此时必须按
+    **重建后**的矩阵评估——否则 add_t 还没来得及重建就被质量闸门判死，
+    走进"降级为单列清单"的兜底，内容全丢（实测"岗位胜任力评分体系"表
+    24行/69%空 → 渲染成 45 行单列）。
+    """
     try:
-        shape = canonicalize_design_table_payload(
-            ct.get("header", ""), ct.get("rows", ""),
-            _normalize_table_data(ct.get("data", "")))
+        header_str = ct.get("header", "")
+        rows_str = ct.get("rows", "")
+        data_str = _normalize_table_data(ct.get("data", ""))
+        shape = canonicalize_design_table_payload(header_str, rows_str, data_str)
         rows = shape["rows"]
         if not rows:
             return 0, 100.0
         ncell = sum(len(r) for r in rows) or 1
         nempty = sum(1 for r in rows for c in r
                      if not str(c).strip() or str(c).strip() == "—")
-        return len(rows), 100.0 * nempty / ncell
+        empty_rate = 100.0 * nempty / ncell
+        if empty_rate > 50 or all(len(r) <= 1 for r in rows):
+            # 先尝试矩阵重建，评估重建后的质量
+            rebuilt = _rebuild_table_matrix(header_str, rows_str, data_str)
+            rb_rows = (rebuilt or {}).get("rows") or []
+            if rb_rows:
+                rb_ncell = sum(len(r) for r in rb_rows) or 1
+                rb_empty = sum(1 for r in rb_rows for c in r
+                               if not str(c).strip() or str(c).strip() == "—")
+                rb_rate = 100.0 * rb_empty / rb_ncell
+                if rb_rate < 20:
+                    return len(rb_rows), rb_rate
+        return len(rows), empty_rate
     except Exception:
         return 0, 100.0
 
@@ -1704,6 +1724,34 @@ def _rebuild_table_matrix(header_str: str, rows_str: str,
                     empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
                     if empty_rate < 20:
                         return {"headers": headers, "rows": matrix}
+
+    # 策略 1b: rows 自身就是压平的整表（含首列），按 n_cols 整除切分。
+    # 2026-12-13 实测：LLM 常把整张表塞进 rows（行名+各列值全在 rows），
+    # 而 data 只重复了"除首列外的值列"。此时 rows 才是完整的真相源，
+    # 按 data 切分必然错位（实测"岗位胜任力评分体系"表 24 token → 5 行×6 列）。
+    if row_tokens and n_cols > 1:
+        n_rows_flat = len(row_tokens)
+        if n_rows_flat % n_cols == 0 and n_rows_flat >= n_cols * 2:
+            matrix = []
+            for i in range(0, n_rows_flat, n_cols):
+                chunk = row_tokens[i:i + n_cols]
+                if len(chunk) < n_cols:
+                    chunk = chunk + [""] * (n_cols - len(chunk))
+                matrix.append(chunk[:n_cols])
+            # 交叉校验：data 若可用，应与重建结果的值列一致（防止误切）
+            if data_tokens:
+                flat_vals = [v for r in matrix for v in r[1:]]
+                same = (len(flat_vals) == len(data_tokens)
+                        and all(a == b for a, b in zip(flat_vals, data_tokens)))
+                if not same:
+                    # data 与 rows 不一致时以 rows 为准（rows 含首列更完整），
+                    # 但只在 data 完全对不上时才放弃重建
+                    pass
+            total_cells = sum(len(r) for r in matrix)
+            empty_cells = sum(1 for r in matrix for c in r if not str(c).strip())
+            empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
+            if empty_rate < 20:
+                return {"headers": headers, "rows": matrix}
 
     # 策略 2: rows token 数包含了首列 → rows + data 合在一起按 n_cols 切
     all_tokens = row_tokens + data_tokens

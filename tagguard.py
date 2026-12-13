@@ -540,11 +540,40 @@ def audit_and_repair(text: str):
     for start, end, new in sorted(replacements, key=lambda x: -x[0]):
         text = text[:start] + (new + "\n" if new else "") + text[end:]
 
+    # 摘要区标签残留清理（T7）
+    # 2026-12-13 实测：LLM 偶尔把 <table/> 写进摘要里。学术规范要求摘要为纯文字，
+    # 且摘要区的标签会拿到"章前顺序号"（表1），与正文章内序号（表3-1）两套体系，
+    # 直接造成"表1 引用了但无对应图注"的悬空引用。此处确定性剔除摘要区结构化标签。
+    text, n_abs = _strip_abstract_zone_tags(text)
+    if n_abs:
+        report["fixed"]["abstract_tags"] = n_abs
+
     # 正文引用占位修复（"如图X所示"→实际序号）
     text, n_refs = fix_placeholder_refs(text)
     if n_refs:
         report["fixed"]["refs"] = n_refs
     return text, report
+
+
+def _strip_abstract_zone_tags(text: str):
+    """剔除"摘要…关键词"区间内的结构化标签（<table/> <chart/> <drawing/> 等）。
+
+    返回 (新文本, 剔除数量)。摘要区必须纯文字——学校规范如此，且章前标签
+    的顺序编号与正文章内序号不是同一套编号体系，留着必成悬空引用。
+    """
+    if not text:
+        return text, 0
+    m = re.search(r"摘\s*要(.*?)关\s*键\s*词", text, re.S)
+    if not m:
+        return text, 0
+    zone = m.group(1)
+    cleaned, n = re.subn(r"<(?:table|drawing|chart|graphic)\b[^>]*/?>", "", zone)
+    if not n:
+        return text, 0
+    # 清掉剔除后留下的连续空行，避免摘要段出现大段空白
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    new_text = text[:m.start(1)] + cleaned + text[m.end(1):]
+    return new_text, n
 
 
 def render_report_text(report: dict) -> str:
