@@ -572,9 +572,9 @@ def _add_orphan_refs(txt, orphan_labels, reg):
 #   ② 必须带图表标题里的实质信息，不能是"相关数据如图X所示"式空壳；
 #   ③ 只陈述"这张图表讲什么"，不替作者编因果/结论（编结论等于伪造分析）。
 _ORPHAN_REF_TEMPLATES = (
-    "由{lab}可见，{title}所反映的差异与分布如下。",
-    "由{lab}可见，{title}的构成与对比结果如下。",
-    "由{lab}可见，{title}的取值与差异汇总如下。",
+    "由{lab}可见，{title}反映了本节所涉数据的具体构成与取值分布。",
+    "由{lab}可见，{title}呈现了相关指标之间的对比关系与差异特征。",
+    "由{lab}可见，{title}汇总了该部分维度的测算结果与占比情况。",
 )
 
 
@@ -617,7 +617,17 @@ def _repair_orphan_refs(txt):
                            "该标签没有可用标题，补出来的引用句只能是空壳，未补"))
             continue
         tpl = _ORPHAN_REF_TEMPLATES[sum(ord(c) for c in title) % len(_ORPHAN_REF_TEMPLATES)]
-        sent = tpl.format(lab=key, title=title[:30])
+        # 标题按词边界截断，避免"…对比的取值与差异汇"这种半截话；
+        # 截不到词边界就整条保留（句子略长好过断在词中间）。
+        used = title
+        if len(title) > 30:
+            cut = title[:30]
+            m = re.search(r"[\u4e00-\u9fffA-Za-z0-9]{4}$", cut)
+            if m and m.start() > 0:
+                used = cut[:m.start()]
+            else:
+                used = title
+        sent = tpl.format(lab=key, title=used)
         edits.append((pos, sent, key))
         acts.append(_act("orphan_refs", f"补引用句: {key}", "正文无引用", sent[:36]))
     for pos, sent, key in sorted(edits, key=lambda x: -x[0]):
