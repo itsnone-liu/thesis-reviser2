@@ -1594,8 +1594,10 @@ def add_c(doc, ct: dict, chart_bytes: bytes, cn):
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _cap = str(title)
-    # registry章节式编号(cn形如"5-1"字符串): 图注带编号才能与正文引用对账
-    if isinstance(cn, str) and "-" in cn and not re.match(r'^图\s?\d{1,2}[-–]\d{1,3}', _cap):
+    # 编号两种形态都要补"图"前缀: 章节式(cn 为 "5-1" 字符串)与顺序式(cn 为整数)。
+    # 旧代码只认 str, 顺序编号下 cn 是 int → 图注退化成裸标题, 正文"如图1所示"与
+    # 图注无法对账(996b 论文 6 张图全无"图"字样)。title 已自带编号时不重复加。
+    if cn is not None and not re.match(r'^图\s*\d{1,2}(?:[-–—]\d{1,3})?', _cap):
         _cap = f"图{cn} {_cap}"
     r = p_title.add_run(_cap)
     set_run_font(r, "宋体", 10, bold=True)
@@ -3576,11 +3578,17 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
                             continue
                     pt_last_heading = line
                     p = doc.add_paragraph()
+                    # 落 Heading 样式: 审计/Word 导航靠它识别章节(此前全文 Normal,
+                    # 审计 chapters 恒 0)。字体/字号/对齐仍走下面的直接格式, 不被样式覆盖。
+                    # 只给"第N章"挂 Heading 1: 摘要/关键词/参考文献也挂会把章数虚增(9≠6)。
+                    if re.match(r'^第[一二三四五六七八九十\d]+章\s+\S', line):
+                        p.style = doc.styles['Heading 1']
                     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     p.paragraph_format.space_before = Pt(12)
                     p.paragraph_format.space_after = Pt(12)
                     r = p.add_run(line)
                     set_run_font(r, "黑体", 16, bold=True)
+                    r.font.color.rgb = RGBColor(0, 0, 0)  # 抵消Heading默认蓝字, 保持原黑体观感
                     if need_page_break:
                         pPr = p._element.get_or_add_pPr()
                         pb = OxmlElement('w:pageBreakBefore')
@@ -3627,12 +3635,19 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
 
                 if is_level3:
                     p = doc.add_paragraph()
+                    p.style = doc.styles['Heading 3']
                     r = p.add_run(line)
                     set_run_font(r, "宋体", 12, bold=True)
+                    r.font.color.rgb = RGBColor(0, 0, 0)
+                    # Heading 3 自带 10pt 段前, 会把原有行距顶开; 显式还原原 0/10 段距
+                    p.paragraph_format.space_before = Pt(0)
+                    p.paragraph_format.space_after = Pt(10)
                 elif is_level2:
                     p = doc.add_paragraph()
+                    p.style = doc.styles['Heading 2']
                     r = p.add_run(line)
                     set_run_font(r, "黑体", 14, bold=True)
+                    r.font.color.rgb = RGBColor(0, 0, 0)
                     p.paragraph_format.space_before = Pt(6)
                     p.paragraph_format.space_after = Pt(6)
                 else:

@@ -18,7 +18,24 @@ AR_CH_HEAD = re.compile(r"^(\d{1,2})(?:([^\d.\s].{0,40})|\s+([^\d].{0,40})|\.\s+
 def is_chapter_head(text):
     s = text.strip()
     return bool(CH_HEAD.match(s) or AR_CH_HEAD.match(s))
+
 CH_HEAD.match  # noqa
+
+
+def _chapter_title_hit(para, text):
+    """章标题双判: 段落样式是 Heading 1, 或文本形如"第N章 X"/"N X"。
+
+    为什么双判: 新渲染器会给标题设 Heading 样式, 但历史产物/第三方 docx 全是
+    Normal。只认样式 → 章节数恒 0, 字数检查一次都不执行; 只认文本 → 目录行
+    (带 \\t 页码) 会被当成正文章节。两者互为兜底, 且都必须排除 \\t 行。
+    """
+    raw = text or ""
+    s = raw.strip()
+    if not s or "\t" in raw:
+        return False
+    return (para is not None and para.style.name == "Heading 1") or is_chapter_head(s)
+
+
 CAPT_RE = {"图": re.compile(r"^(图\s*(\d{1,2}))[  \u3000]*\S"), "表": re.compile(r"^(表\s*(\d{1,2}))[  \u3000]*\S")}
 REF_RE = re.compile(r"[如见]?[图表]\s*(\d{1,2})")
 PLACEHOLDER_RE = re.compile(r"占位|图缺(?!少|失)|此处插入|请替换|XXX+|\[待补充\]|\[待完善\]|【待补充】")
@@ -58,11 +75,16 @@ def _pct_check(tbl, warn_prefix):
     headers = [h for h in tbl[0]]
     body = tbl[1:]
     RATE = re.compile(r"提升|增长|同比|变化|降幅|涨幅|增速|增幅|提高|降低|下降|波动")
+    # 每行独立指标语义(如"中度以上占比"逐行 61.4/54.2/49.7): 列内各行不是同一
+    # 构成的分量, 求和到 100% 无意义 → 跳过构成和校验, 避免假阳性。
+    INDEP = re.compile(r"中度以上|均值|平均|达标率|合格率|单项|比例均值|比率|中位数|标准差|指数|得分|满意度")
     for off in (0, 1):
         eff = headers[off:]
         # 仅构成语义表头(占比/构成/比重/份额)才要求和=100; 率类指标列(毛利率/达标率)是每行独立指标
         # 年份列表头(如"2021年股权融资占比")是跨年时间序列, 不做构成检查
         if any(re.search(r"\d{4}年", h) for i, h in enumerate(eff) if h and re.search(r"占比|构成|比重|份额", h)):
+            return None
+        if any(h and re.search(r"占比|构成|比重|份额", h) and INDEP.search(h) for h in eff):
             return None
         pct_idx = [i for i, h in enumerate(eff) if h
                    and re.search(r"占比|构成|比重|份额", h) and not RATE.search(h)]
@@ -121,7 +143,7 @@ def audit_docx_only(path, ptype):
     _doc = Document(path)
     text = "\n".join(paras)
     res = {"file": path, "type": ptype, "problems": [], "verdict": "✅",
-           "stats": {}, "fixes": []}
+           "stats": {}, "checked": {}, "fixes": []}
 
     # ---- 封面(前10段应含关键字段) ----
     head = "\n".join(paras[:10])
@@ -142,22 +164,25 @@ def audit_docx_only(path, ptype):
         res["problems"].append("缺目录")
 
     # ---- 章节(剥离目录区: 首个正文章头之前带\t页码的行) ----
-    body_start = next((i for i, para in enumerate(_doc.paragraphs) if para.style.name == "Heading 1" and is_chapter_head(para.text)), None)
-    if body_start is None: body_start = 0
-    for i, p in enumerate(paras):
-        if body_start == 0 and is_chapter_head(p) and "\t" not in p:
-            body_start = i
-            break
+    # 双判: 样式(Heading 1) 或 文本(第N章/N 标题); 只认样式会让历史产物章节数恒 0
+    body_start = next((i for i, para in enumerate(_doc.paragraphs)
+                       if _chapter_title_hit(para, paras[i] if i < len(paras) else para.text)
+                       and is_chapter_head(para.text)), None)
+    if body_start is None:
+        body_start = 0
     body = paras[body_start:]
     toc_zone = "\n".join(paras[:body_start])
     chs = []  # (title, start_idx)
     for i, p in enumerate(body):
         s = p.strip()
         original = _doc.paragraphs[body_start + i] if body_start + i < len(doc.paragraphs) else None
-        if is_chapter_head(s) and (original is None or original.style.name == "Heading 1" or body_start == 0) and "\t" not in s and len(s) < 80 \
+        if _chapter_title_hit(original, p) and len(s) < 80 \
                 and not re.search(r"[。；]", s):
             chs.append((s, i))
     res["stats"]["chapters"] = len(chs)
+    # checked: 每类检查"实际执行次数"。没有它就无法区分"检查通过"与"检查从未执行"
+    # (此前 chapters 恒 0, 外部无从分辨是 0 章还是没查)。
+    res["checked"]["chapters"] = len(chs)
     for k, (title, si) in enumerate(chs):
         ei = chs[k + 1][1] if k + 1 < len(chs) else len(body)
         wc = sum(len(x) for x in body[si:ei])
@@ -177,6 +202,7 @@ def audit_docx_only(path, ptype):
     blanks = [os.path.basename(n) for n, b in imgs if _img_blank(b)]
     res["stats"]["images"] = n_img
     res["stats"]["blank_images"] = len(blanks)
+    res["checked"]["blank_images"] = len(imgs)  # 实际做过空白检测的媒体文件数
     if blanks:
         res["problems"].append(f"空白图{len(blanks)}张")
 
@@ -184,6 +210,8 @@ def audit_docx_only(path, ptype):
     capt_line = re.compile(r"^([图表])")
     _tok = re.compile(r"([图表])\s*(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?(?=\s|$)")
     _REF_SENT = re.compile(r"显示|如下|所示|可知|可以看出|中可|给出|列出|反映了|表明")
+    n_figcaps = 0   # 识别到的图注条数
+    n_figrefs = 0   # 正文/表格里出现的图编号引用条数(去重)
     for kind in ("图", "表"):
         caps = []          # [(line_idx, C, N_or_None, full)]
         for i, p in enumerate(paras):
@@ -245,16 +273,24 @@ def audit_docx_only(path, ptype):
         # 图注数与图片数匹配
         if kind == "图":
             n_figcaps = len(caps)
+            n_figrefs = len(refs)
             if n_figcaps and abs(n_figcaps - n_img) > 0:
                 res["problems"].append(f"图注{n_figcaps}个vs图片{n_img}张不匹配")
     res["stats"]["tables"] = len(tables)
+    # 图检查覆盖条目=图片对象+图注行+图引用: 旧产物图注是裸标题(无"图N"编号)时
+    # cap 与 ref 都可能为 0, 但 6 张图仍被逐张核对过; 只记图注数会伪装成"没检查"。
+    res["checked"]["figures"] = n_img + n_figcaps + n_figrefs
+    res["checked"]["tables"] = len(tables)
 
     # ---- 表格占比 ----
+    n_pct = 0
     for ti, tbl in enumerate(tables):
         t = tbl[0][0] if tbl and tbl[0] and tbl[0][0] else f"表{ti+1}"
         w = _pct_check(tbl, f"表\"")
+        n_pct += 1
         if w:
             res["problems"].append(w)
+    res["checked"]["pct_tables"] = n_pct
 
     # ---- 参考文献：仅在标题到致谢/附录等范围内识别真实条目 ----
     ref_lines = []
@@ -272,6 +308,7 @@ def audit_docx_only(path, ptype):
                 ref_lines.append(t)
     n_refs = len(set(ref_lines))
     res["stats"]["refs"] = n_refs
+    res["checked"]["refs"] = n_refs
     if n_refs < 10:
         res["problems"].append(f"参考文献不足({n_refs}<10)")
     if ref_start is not None and ref_lines and not any(re.match(r"^(?:\[\s*\d+|［\s*\d+|\d+[.．、])", x) for x in ref_lines):
