@@ -35,7 +35,7 @@ except Exception:
 try:
     from tagguard import (audit_and_repair, render_report_text,
                           check_numeric_consistency, consistency_summary,
-                          normalize_chart_type)
+                          normalize_chart_type, strip_bare_ref_lines)
 except Exception:
     audit_and_repair = None
     render_report_text = None
@@ -44,6 +44,12 @@ except Exception:
 
     def normalize_chart_type(t):
         return (t or "bar").strip().lower()
+
+    def strip_bare_ref_lines(text):
+        """tagguard 不可用时的降级实现(与 tagguard 同规则, 保证渲染不崩)。"""
+        import re as _re
+        return _re.subn(r"^[ \t\u3000]*[图表]\s*\d{1,2}(?:\s*[-–—]\s*\d{1,2})?[ \t\u3000]*$",
+                        lambda m: _re.sub(r"[^\n]", " ", m.group(0)), text, flags=_re.M)
 
 # ==================== 配置 ====================
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
@@ -3376,6 +3382,7 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
     # 渲染导致图注×2, 何晋案: 10种图/表注重复)
     # 0908一般性加固: 剥离前先对账(自报清单 vs 实际标签), 缺标签图进receipt报警(全专业)
     figures_missing_tags = []
+    figures_declared = []   # 自报清单全量(落进回执, 供审计判"自报图表缺失")
     _fig_blocks = re.findall(r'\[FIGURES\]\s*(.*?)\[/FIGURES\]', full_text, re.S)
     if _fig_blocks:
         _declared = set()
@@ -3384,6 +3391,7 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
                 _m = re.match(r"^\s*([图表]\s*\d{1,2}(?:-\d{1,2})?)\s+\S", _ln)
                 if _m:
                     _declared.add(re.sub(r"\s+", "", _m.group(1)))
+        figures_declared = sorted(_declared)
         _actual = set()
         for _m in re.finditer(r'<(?:drawing|table|chart)\b[^>]*?title="([图表]\s*\d{1,2}(?:-\d{1,2})?)', full_text):
             _actual.add(re.sub(r"\s+", "", _m.group(1)))
@@ -3461,7 +3469,7 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
         if _ph.get("replaced"):
             print(f"  [图表引用] 占位符替换 {_ph['replaced']} 处: {_ph.get('sample')}")
         else:
-            print("  [图表引用] 已清除无法解析的占位符记号")
+            print("  [图表引用] 占位符key无法解析, 已退化为可读编号(图N/表N)")
         full_text = _ph_text
         charts = tolerant_extract_charts(full_text)
         tables = tolerant_extract_tables(full_text)
@@ -3475,7 +3483,7 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
         _fig_labels = _registry.get("labels", {})
     # 替换后自检: 正文不得残留 {FIG: / {TAB:(正常路径不触发, 兜住分隔符畸形等残留)
     if strip_residual_placeholders(full_text) != full_text:
-        print("  ⚠ [图表引用] 仍有占位符残留, 已清除并重算编号")
+        print("  ⚠ [图表引用] 仍有占位符残留, 已退化为可读编号并重算编号")
         full_text = strip_residual_placeholders(full_text)
         charts = tolerant_extract_charts(full_text)
         tables = tolerant_extract_tables(full_text)
@@ -3503,6 +3511,15 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
         # 位置已变, 图注编号表必须随新 registry 重取, 否则图注丢掉"图C-N"前缀
         _fig_labels = _registry.get("labels", {})
 
+    # 裸编号行清理(P0-1, 2026-12-14 土木实锤): {FIG:fig-1} 独占一段时, 编号替换后只剩
+    # 一个"图1-1"段落, 与渲染端自动生成的图注撞成两条注(审计: 重复(1,1)/序列[1,2,1]/
+    # 图注10vs图片9)。此处按"整段只有一个编号"判定为残留占位行, 空成等长空格——
+    # 长度不变, 上面算好的 els 位置不会失效。
+    _bare_text, _n_bare = strip_bare_ref_lines(full_text)
+    if _n_bare:
+        print(f"  [标签清理] 去掉独占一行的裸图表编号 {_n_bare} 处")
+        full_text = _bare_text
+
     parts, le = [], 0
     for s, e, t, d in els:
         if s > le:
@@ -3511,6 +3528,20 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
         le = e
     if le < len(full_text):
         parts.append(("text", full_text[le:]))
+
+    # 交付同源(P1-2): 把"实际用于排版的最终文本"落盘到 docx 旁。闸门/调用方交付 txt
+    # 时必须用这一份, 否则下载到的 txt 还带 {FIG:}/{TAB:} 占位符, 与 docx 不同源。
+    # 题目行补回头部: 正文里它被 strip_title_from_txt 摘掉(封面单独排), 但交付的 txt
+    # 开头没有题目会显得残缺; "论文题目：X" 是 extract_title_from_txt 认得的原格式,
+    # 下一轮重新渲染会再摘一次, 幂等。
+    _rendered_txt = str(docx_path) + ".rendered.txt"
+    try:
+        with open(_rendered_txt, "w", encoding="utf-8") as f:
+            if txt_title:
+                f.write(f"论文题目：{txt_title}\n\n")
+            f.write(full_text)
+    except OSError as e:
+        print(f"  ⚠ [渲染文本] 同源文本落盘失败(不影响docx): {e}")
 
     update("正在生成Word排版...", 60)
     doc = Document()
@@ -3541,6 +3572,9 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
         "drawings": {"total": 0, "ok": 0, "placeholder": 0, "missing_image": []},
         "postflight": {"docx_valid": False, "mismatches": []},
         "figures_missing_tags": figures_missing_tags,  # 0908: 自报清单有但无标签的图/表
+        # 自报清单全量: 审计器据此判"自报了但成品一张图注都没有"(0=0 空过)。
+        # 存在回执里而不是正文, 是因为 [FIGURES] 块渲染前已被剥离。
+        "figures_declared": figures_declared,
         "figure_registry": {
             "scheme": _registry.get("scheme"),
             "unbound_refs": _registry.get("unbound_refs", []),

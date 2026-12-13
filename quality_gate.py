@@ -29,7 +29,8 @@ import time
 ROUND_TIMEOUT = 180
 # 单次 LLM 修复的 token 上限：修复轮不该跟正文生成抢订阅窗口的配额。
 LLM_MAX_TOKENS = 1200
-# 一次闸门最多调几次 LLM（摘要定向返修），避免"修不好就反复试"烧配额。
+# 一次闸门最多调几次 LLM（摘要定向返修 / 表格定向重排各一套预算），
+# 避免"修不好就反复试"烧配额。
 MAX_LLM_CALLS = 2
 # 单类问题的单轮处理上限，防止畸形输入把一轮拖成几分钟。
 MAX_ITEMS = 20
@@ -62,6 +63,9 @@ def audit_and_repair_until_pass(txt_path, docx_path, ptype, cover=None,
     t0 = time.monotonic()
     max_rounds = max(0, int(max_rounds or 0))
     txt = _read_text(txt_path)
+    # 自报清单只从"生成产物"读一次: 渲染会剥掉 [FIGURES] 块, 每轮重取会让第二轮的
+    # "自报图表缺失"凭空消失(实测法学第1轮从6项掉到4项, 掉的是两条 hard)
+    declared = _declared_labels(txt)
     work_txt = _work_txt_path(docx_path)
     state = {"llm_calls": 0}
     diagnostics = []
@@ -73,20 +77,28 @@ def audit_and_repair_until_pass(txt_path, docx_path, ptype, cover=None,
     verdict = "❌"
     audit, receipt = {}, None
     passed = False
-    prev_n = None
+    prev = None  # 上一轮的 (hard 数, 总问题数), 用于收敛判定
 
     for r in range(max_rounds + 1):
         deadline = time.monotonic() + ROUND_TIMEOUT
-        audit, receipt = _audit_once(txt, work_txt, docx_path, ptype, cover,
-                                     update, render_fn, r, max_rounds)
+        audit, receipt, rendered = _audit_once(txt, work_txt, docx_path, ptype, cover,
+                                               update, render_fn, r, max_rounds,
+                                               declared=declared)
+        # 交付同源(P1-2): 后续修什么、最后交付什么, 都以"这一版 docx 实际排版用的文本"
+        # 为底本。否则渲染期做的占位符替换/编号改写只进 docx, 下发 txt 还是替换前那份。
+        if rendered is not None and rendered != txt:
+            txt = rendered
+            _write_text(work_txt, txt)
         verdict = audit.get("verdict") or "❌"
         probs = _dedup_problems(
             _collect_problems(txt, audit, receipt, ptype, ledger_obj, diagnostics))
         if r == 0:
             initial = probs
         final = probs
-        history.append({"round": r, "verdict": verdict, "problems": len(probs)})
-        _emit(update, f"质量检查第{r}轮：{verdict} 待修{len(probs)}项",
+        n_hard = sum(1 for p in probs if p.get("level") == "hard")
+        history.append({"round": r, "verdict": verdict, "problems": len(probs),
+                        "hard": n_hard})
+        _emit(update, f"质量检查第{r}轮：{verdict} 待修{len(probs)}项(阻断{n_hard})",
               5 + int(85 * r / max(1, max_rounds + 1)))
 
         if not probs:
@@ -94,13 +106,18 @@ def audit_and_repair_until_pass(txt_path, docx_path, ptype, cover=None,
             break
         if r >= max_rounds:
             break
-        # 收敛判定：只允许"问题数严格下降"。相等或反弹说明修复方向有害/无效，
-        # 继续修只会振荡，立即停止并如实回报。
-        if prev_n is not None and len(probs) >= prev_n:
-            unrep.append(_un("convergence", f"问题数 {prev_n}→{len(probs)} 未下降",
-                             "修复未收敛（每轮问题数必须严格下降），提前停止以免振荡"))
-            break
-        prev_n = len(probs)
+        # 收敛判定(P2-1): 只有 hard 数不降 **且** 总问题数也不降才算振荡。
+        # 旧判据只看总数, 法学第0/1轮都是2项(全是warn)就被判"未下降"提前停止,
+        # 后续本来可修的 warn 项一次都没试。
+        if prev is not None:
+            prev_hard, prev_total = prev
+            if n_hard >= prev_hard and len(probs) >= prev_total:
+                unrep.append(_un("convergence",
+                                 f"问题数 {prev_total}→{len(probs)} 未下降"
+                                 f"(阻断{prev_hard}→{n_hard})",
+                                 "修复未收敛（阻断项与总数都不降），提前停止以免振荡"))
+                break
+        prev = (n_hard, len(probs))
         new_txt, acts, urs = _repair(txt, probs, ptype, state, update, deadline,
                                      receipt, ledger_obj)
         if not acts and new_txt == txt:
@@ -155,16 +172,25 @@ def _default_render(work_txt, docx_path, ptype, cover, drawing_folder, cb):
     render(work_txt, docx_path, ptype, cover, drawing_folder, cb)
 
 
-def _audit_once(txt, work_txt, docx_path, ptype, cover, update, render_fn, r, max_rounds):
-    """写 txt → 渲染 → 审计 docx，返回 (audit, 渲染回执)。"""
+def _audit_once(txt, work_txt, docx_path, ptype, cover, update, render_fn, r, max_rounds,
+                declared=None):
+    """写 txt → 渲染 → 审计 docx，返回 (audit, 渲染回执, 同源文本)。
+
+    第三个返回值是"这一版 docx 实际用的文本"(core 渲染时落在 docx 旁的 .rendered.txt)。
+    闸门用它做后续修复与最终交付的底本，保证下发的 txt 与 docx 同源。
+    declared 由调用方传入(自报清单在渲染时已被剥离, 不能每轮从 txt 里重取, 否则
+    第一轮之后"自报图表缺失"就查不出来了)。
+    """
     _write_text(work_txt, txt)
     # 先删旧 docx：渲染失败时若留着上一轮产物，审计会把"没渲染成功"当成
-    # "渲染通过"，是最容易骗过闸门的一条路径。
-    try:
-        if os.path.exists(docx_path):
-            os.remove(docx_path)
-    except OSError:
-        pass
+    # "渲染通过"，是最容易骗过闸门的一条路径。同源文本(.rendered.txt)一起删——
+    # 否则这一轮没写出新文本时会误读上一轮的，把旧底本当成新底本交付。
+    for _stale in (docx_path, str(docx_path) + ".rendered.txt"):
+        try:
+            if os.path.exists(_stale):
+                os.remove(_stale)
+        except OSError:
+            pass
 
     span = max(5, int(85 / max(1, max_rounds + 1)))
     base = 5 + r * span
@@ -180,15 +206,39 @@ def _audit_once(txt, work_txt, docx_path, ptype, cover, update, render_fn, r, ma
     try:
         fn(work_txt, docx_path, ptype, cover, None, cb)
     except Exception as e:  # 渲染失败本身就是一条阻断性缺陷，不能让它冒泡杀死任务
-        return _synthetic_audit(docx_path, ptype, f"渲染失败: {e}"), None
+        return _synthetic_audit(docx_path, ptype, f"渲染失败: {e}"), None, None
     if not os.path.exists(docx_path):
-        return _synthetic_audit(docx_path, ptype, "渲染失败: 未产出 docx"), None
+        return _synthetic_audit(docx_path, ptype, "渲染失败: 未产出 docx"), None, None
+    rendered = _read_rendered_text(docx_path)
     try:
         from audit_final import audit_docx_only
-        audit = audit_docx_only(docx_path, ptype)
+        # 自报清单要传进审计：法学"自报3个图表但一个标签都没有"此前判 ✅(空过)
+        audit = audit_docx_only(docx_path, ptype,
+                                declared=declared if declared is not None
+                                else _declared_labels(txt))
     except Exception as e:
-        return _synthetic_audit(docx_path, ptype, f"审计失败: {e}"), None
-    return audit, _read_receipt(docx_path)
+        return _synthetic_audit(docx_path, ptype, f"审计失败: {e}"), None, rendered
+    return audit, _read_receipt(docx_path), rendered
+
+
+def _declared_labels(txt):
+    """[FIGURES] 自报清单 → ["图5-1", "表3-1"]（与 core 渲染前对账同一口径）。"""
+    out = []
+    for blk in re.findall(r"\[FIGURES\]\s*(.*?)\[/FIGURES\]", txt or "", re.S):
+        for line in blk.splitlines():
+            m = re.match(r"^\s*([图表]\s*\d{1,2}(?:-\d{1,2})?)\s+\S", line)
+            if m:
+                out.append(re.sub(r"\s+", "", m.group(1)))
+    return out
+
+
+def _read_rendered_text(docx_path):
+    """读 core 落在 docx 旁的"实际排版文本"（同源交付的唯一真相源）。"""
+    try:
+        with open(str(docx_path) + ".rendered.txt", encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return None
 
 
 def _synthetic_audit(docx_path, ptype, problem):
@@ -221,6 +271,7 @@ def _collect_problems(txt, audit, receipt, ptype, ledger_obj, diagnostics):
         probs.append(_p("docx", str(p), "hard" if hard else "warn"))
 
     for name, fn in (("refs", _ref_problems),
+                     ("orphan_refs", _orphan_problems),
                      ("ref_quality", _quality_problems),
                      ("citations", _citation_problems),
                      ("abstract", lambda t: _abstract_problems(t, ptype)),
@@ -237,15 +288,44 @@ def _collect_problems(txt, audit, receipt, ptype, ledger_obj, diagnostics):
     return probs
 
 
+def _figures_block_masked(txt):
+    """把 [FIGURES]…[/FIGURES] 自报清单抹成等长空白（位置不变）。
+
+    自报清单长得像引用（"图5-1 标题"），不抹掉会让双向差集失真：自报过的号会被
+    当成"正文引用过"，孤儿图表就查不出来；自报但没标签的号又会变成假"引用失配"。
+    """
+    return re.sub(r"\[FIGURES\].*?(?:\[/FIGURES\]|$)",
+                  lambda m: re.sub(r"[^\n]", " ", m.group(0)), txt or "", flags=re.S)
+
+
 def _ref_problems(txt):
     """正文引用编号在图表编号集合里不存在 → 引用失配（与审计同一套双向差集）。"""
     from figure_registry import verify_references
     _els, reg = _els_and_registry(txt)
-    _refs, _caps, (only_ref, _only_cap) = verify_references(txt, reg)
+    _refs, _caps, (only_ref, _only_cap) = verify_references(_figures_block_masked(txt), reg)
     if not only_ref:
         return []
     sample = ",".join(sorted(only_ref)[:6])
     return [_p("refs", f"图表引用失配{len(only_ref)}处(如{sample})", "warn")]
+
+
+def _orphan_problems(txt):
+    """双向差集的另一半：有图注、正文一次都没引用（only_cap）。
+
+    为什么必须报（2026-12-14 E2E）：4/5 篇存在这种孤儿图表（机械 8 条、土木 9 条、
+    设计 2 条、管理 4 条），旧闸门只修 only_ref，这些图表等于白画——图在论文里，
+    论证里却从没出现过。级别 warn 是因为它能被 _repair_orphan_refs 自动补上；
+    补不上的会落到 unrepairable 随成品附原因。
+    """
+    from figure_registry import verify_references
+    _els, reg = _els_and_registry(txt)
+    if not reg:
+        return []
+    _refs, _caps, (_only_ref, only_cap) = verify_references(_figures_block_masked(txt), reg)
+    if not only_cap:
+        return []
+    sample = ",".join(sorted(only_cap)[:6])
+    return [_p("orphan_refs", f"图表无人引用{len(only_cap)}处(如{sample})", "warn")]
 
 
 def _quality_problems(txt):
@@ -304,12 +384,18 @@ def _selfref_problems(txt):
 
 
 def _table_problems(receipt):
-    """渲染回执里表格失败/降级（内容残缺被降级成单列清单）。"""
+    """渲染回执里表格失败/降级（内容残缺被降级成单列清单）。
+
+    级别=hard（2026-12-14 改）：管理实跑 2/8 张表只剩表头+1行，回执明明报了
+    "内容残缺(22行,空格率67%)"，因为这里标的是 warn，闸门仍然 passed=True 交付。
+    表内容残缺等于数据丢失，是交付级缺陷，必须先修好再交付（修不好就拦，不静默发）。
+    """
     failed = (((receipt or {}).get("tables") or {}).get("failed") or [])
     if not failed:
         return []
     titles = "；".join(str(f.get("title") or "")[:16] for f in failed[:3])
-    return [_p("tables", f"表格渲染失败{len(failed)}张(如{titles})", "warn")]
+    sample = "；".join(str(f.get("error") or "")[:20] for f in failed[:2])
+    return [_p("tables", f"表格渲染失败{len(failed)}张(如{titles}): {sample}", "hard")]
 
 
 def _ledger_problems(txt, ptype, ledger_obj):
@@ -365,6 +451,8 @@ def _repair(txt, probs, ptype, state, update, deadline, receipt, ledger_obj):
     steps = []
     if "refs" in kinds:
         steps.append(("refs", lambda t: _repair_references(t)))
+    if "orphan_refs" in kinds:
+        steps.append(("orphan_refs", lambda t: _repair_orphan_refs(t)))
     if "ref_quality" in kinds:
         steps.append(("ref_quality", lambda t: _repair_reference_quality(t)))
     if "selfref" in kinds:
@@ -372,7 +460,7 @@ def _repair(txt, probs, ptype, state, update, deadline, receipt, ledger_obj):
     if "citations" in kinds:
         steps.append(("citations", lambda t: _repair_citations(t)))
     if "tables" in kinds:
-        steps.append(("tables", lambda t: _repair_tables(t, receipt)))
+        steps.append(("tables", lambda t: _repair_tables(t, receipt, state, deadline)))
     if "ledger" in kinds:
         steps.append(("ledger", lambda t: _repair_ledger(t, ptype, ledger_obj)))
     if need_abs:
@@ -478,6 +566,72 @@ def _add_orphan_refs(txt, orphan_labels, reg):
     return txt, n
 
 
+# 孤儿图表补引用句的模板。必须同时满足三件事（都是实测踩出来的）：
+#   ① 含 figure_registry._ANALYTIC_VERBS 里的分析性词——否则下一轮 _quality_problems
+#      又会把它判成"无分析性动词"，修好即报，来回振荡；
+#   ② 必须带图表标题里的实质信息，不能是"相关数据如图X所示"式空壳；
+#   ③ 只陈述"这张图表讲什么"，不替作者编因果/结论（编结论等于伪造分析）。
+_ORPHAN_REF_TEMPLATES = (
+    "由{lab}可见，{title}所反映的差异与分布如下。",
+    "由{lab}可见，{title}的构成与对比结果如下。",
+    "由{lab}可见，{title}的取值与差异汇总如下。",
+)
+
+
+def _repair_orphan_refs(txt):
+    """A2. 给"有图注、正文一次都没引用"的图表补一句带标题信息的引用句。
+
+    为什么用确定性模板而不调 LLM（P1-1 的方案选择）：
+      ① 闸门每轮都要重渲染，LLM 输出不可复现——同一份稿子两次跑出两种正文，
+         回归基线和"修完再验"都没法对账；
+      ② 这类句子只需要"指向 + 说清这张图表是什么"，标题本身就是实质信息；让 LLM
+         写"分析"，它没有数据可依，只能凭空编因果，等于伪造分析（T2 删套话正是
+         为了这个）；
+      ③ 模板句必然落在分析性动词表内，不会与引用质量检查互相打架（LLM 版不保证）。
+    模板按标题字符和轮换三种措辞，避免整篇都是同一句。
+    """
+    from figure_registry import verify_references
+    els, reg = _els_and_registry(txt)
+    if not reg or not els:
+        return txt, [], []
+    _refs, _caps, (_only_ref, only_cap) = verify_references(_figures_block_masked(txt), reg)
+    if not only_cap:
+        return txt, [], []
+    labels = reg.get("labels") or {}
+    kind_by_pos = reg.get("kind_by_pos") or {}
+    title_by_pos = {s: _flat((d or {}).get("title") or "") for s, _e, _k, d in els}
+    edits, acts, urs = [], [], []
+    for pos, lab in sorted(labels.items()):
+        if len(edits) >= MAX_ITEMS:
+            break
+        kind = "表" if kind_by_pos.get(pos) == "table" else "图"
+        key = f"{kind}{lab}"
+        if key not in only_cap:
+            continue
+        # 标题里常带"图1-1 "前缀，去掉后再嵌进句子，避免"由图1-1可见，图1-1 …"
+        title = re.sub(r"^\s*[图表]\s*\d{1,2}(?:[-–—]\d{1,2})?\s*",
+                       "", title_by_pos.get(pos) or "")
+        title = title.strip(" 　，,。.；;：:")
+        if len(re.findall(r"[\u4e00-\u9fff]", title)) < 4:
+            urs.append(_un("orphan_refs", f"图表无人引用({key})",
+                           "该标签没有可用标题，补出来的引用句只能是空壳，未补"))
+            continue
+        tpl = _ORPHAN_REF_TEMPLATES[sum(ord(c) for c in title) % len(_ORPHAN_REF_TEMPLATES)]
+        sent = tpl.format(lab=key, title=title[:30])
+        edits.append((pos, sent, key))
+        acts.append(_act("orphan_refs", f"补引用句: {key}", "正文无引用", sent[:36]))
+    for pos, sent, key in sorted(edits, key=lambda x: -x[0]):
+        # 位置若落在某个标签内部(畸形标签把 `>` 拖到很后面), 插进去会破坏标签属性,
+        # 也会被 _mask_tags 当成属性一起抹掉——宁可记不可修, 不插坏文本。
+        if txt.rfind("<", 0, pos) > txt.rfind(">", 0, pos):
+            urs.append(_un("orphan_refs", f"图表无人引用({key})",
+                           "标签位置处在畸形标签内部，未插入引用句以免破坏标签"))
+            continue
+        lead = "" if pos == 0 or (txt[pos - 1] in "\n") else "\n"
+        txt = txt[:pos] + lead + sent + "\n" + txt[pos:]
+    return txt, acts, urs
+
+
 def _repair_self_reference(txt):
     """D. 章节自指"第N章"→"本章"。
 
@@ -544,11 +698,16 @@ def _repair_citations(txt):
     return cur, acts, urs
 
 
-def _repair_tables(txt, receipt):
-    """F. 表格残缺：按渲染回执里的失败表，用 core._rebuild_table_matrix 重建矩阵。
+def _repair_tables(txt, receipt, state=None, deadline=None):
+    """F. 表格残缺：先确定性重建矩阵，重建不了再走"只重排、不造数"的 LLM 定向返修。
 
     重建后把 rows/data 属性改写回标签——这样磁盘上的 txt 与 docx 一致，
     下一轮渲染不必再靠 core 的临时重建兜底。
+
+    为什么还要 LLM 兜底：管理实跑的两张表(表5-2 22 token/3列、表5-3 17 token/4列)
+    行列数除不尽，确定性重建必然错位（宁可错位不如不做）。这类残缺的真相是
+    "LLM 把整表压平进 rows，压平时丢/多了分隔符"，只剩重排能救；重排不新增任何
+    事实（见 _llm_reflow_table 的强校验），救不回来就如实记 unrepairable。
     """
     failed = (((receipt or {}).get("tables") or {}).get("failed") or [])
     if not failed:
@@ -566,9 +725,14 @@ def _repair_tables(txt, receipt):
         rb = _rebuild_table_matrix(el.get("header", ""), el.get("rows", ""),
                                    el.get("data", ""))
         rows = (rb or {}).get("rows") or []
+        how = "确定性重建矩阵"
+        if len(rows) < 2:
+            rows = _llm_reflow_table(el, title, state, deadline) or []
+            how = "LLM定向重排(仅重排不造数)"
         if len(rows) < 2:
             urs.append(_un("tables", f"表格“{title[:16]}”渲染失败",
-                           "header/rows/data 无法重建为多行多列矩阵，需 LLM 重新生成该表"))
+                           "header/rows/data 无法重建为多行多列矩阵；LLM 重排也未通过强校验，"
+                           "需重新生成该表（判不可修，阻断交付）"))
             continue
         tag = txt[el["start_pos"]:el["end_pos"]]
         new_tag = _rewrite_table_tag(tag, rows)
@@ -577,11 +741,87 @@ def _repair_tables(txt, receipt):
                            "标签缺少可改写的 rows/data 属性，未强改"))
             continue
         edits.append((el["start_pos"], el["end_pos"], new_tag))
-        acts.append(_act("tables", f"重建表格矩阵: {title[:16]}",
+        acts.append(_act("tables", f"{how}: {title[:16]}",
                          item.get("error") or "内容残缺", f"{len(rows)}行×{len(rows[0])}列"))
     for s, e, rep in sorted(edits, key=lambda x: -x[0]):
         txt = txt[:s] + rep + txt[e:]
     return txt, acts, urs
+
+
+def _table_tokens(el):
+    """把 header/rows/data 拆成"原始单元格词元"（重排的唯一合法素材）。"""
+    cells = [c.strip() for c in re.split(r"[;,，；|｜]+", el.get("header", "") or "")
+             if c.strip()]
+    toks = [t.strip() for t in re.split(r"[;,，；|｜]+", el.get("rows", "") or "")
+            if t.strip()]
+    toks += [t.strip() for t in re.split(r"[;,，；|｜]+", el.get("data", "") or "")
+             if t.strip()]
+    return cells, toks
+
+
+def _llm_reflow_table(el, title, state=None, deadline=None):
+    """LLM 只做"把已有词元重新排成 n 列矩阵"，不做任何内容生成。
+
+    强校验（缺一即弃用，宁可不修也不发错表）：
+      ① 每行恰为表头列数；② 至少 2 行；③ 非空单元格必须与原始词元逐一相等
+      （多一个字符都算编造）；④ 原始词元必须**全部**用上（不许丢内容）；
+      ⑤ 空单元格占比 < 30%。
+    """
+    state = state if state is not None else {}
+    if state.get("table_llm_calls", 0) >= MAX_LLM_CALLS:
+        return None
+    if _out_of_time(deadline):
+        return None
+    cells, toks = _table_tokens(el)
+    if len(cells) < 2 or len(toks) < len(cells):
+        return None
+    prompt = (
+        f"下面是一张中文论文表格（表名：{title[:30]}）的表头，和它被压平后的全部单元格文本（顺序已乱）。\n"
+        f"表头（列数={len(cells)}）：{','.join(cells)}\n"
+        f"单元格文本（共{len(toks)}个）：\n"
+        + "\n".join(f"- {t}" for t in toks) + "\n"
+        "请把它们还原成表格矩阵。硬性要求：\n"
+        f"1) 每行恰好 {len(cells)} 个单元格；\n"
+        "2) 只能使用上面列出的文本，一个字都不许新增或改写；\n"
+        "3) 原本属于同一个单元格的几段文字（原文里用逗号连在一起）请用中文逗号“，”拼回一个"
+        "单元格，不要把一句话拆成两列；\n"
+        "4) 每行第一列是该行的行名；某个位置确实没有对应文本时填空字符串；\n"
+        "5) 只输出 JSON，格式：{\"rows\": [[\"行名\",\"值1\",\"值2\"], ...]}，不要解释。\n"
+    )
+    state["table_llm_calls"] = state.get("table_llm_calls", 0) + 1
+    try:
+        from core import call_llm
+        out = call_llm(prompt, max_tokens=400, retry=2)
+    except Exception:
+        return None
+    m = re.search(r"\{.*\}", out or "", re.S)
+    if not m:
+        return None
+    try:
+        rows = json.loads(m.group(0)).get("rows") or []
+    except Exception:
+        return None
+    from collections import Counter
+    got, parts = [], []
+    for row in rows:
+        if not isinstance(row, list):
+            return None
+        clean = [str(c or "").strip() for c in row]
+        if len(clean) != len(cells):
+            return None
+        got.append(clean)
+        # 单元格允许是"若干原始词元用逗号拼回"（原文单元格内的逗号被压平时会被拆开），
+        # 但不许出现词元之外的任何文字——这是"只重排、不造数"的底线。
+        for c in clean:
+            parts += [t.strip() for t in re.split(r"[;,，；|｜]+", c) if t.strip()]
+    if len(got) < 2:
+        return None
+    if Counter(parts) != Counter(toks):
+        return None
+    n_empty = sum(1 for row in got for c in row if not c)
+    if n_empty / float(len(got) * len(cells)) > 0.3:
+        return None
+    return got
 
 
 def _repair_ledger(txt, ptype, ledger_obj):

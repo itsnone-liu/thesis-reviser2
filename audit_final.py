@@ -149,7 +149,38 @@ def _pct_check(tbl, warn_prefix):
     return None
 
 
-def audit_docx_only(path, ptype):
+def _declared_counts(declared):
+    """[FIGURES] 自报清单(如 ["图5-1","表3-1"]) → {"图": n, "表": m}。
+
+    为什么按"个数"而不是按编号比对: 自报编号是 LLM 自己排的, 渲染端按章重排后
+    编号本来就允许不同(机械/土木实跑都出现自报号≠成品号), 拿编号逐一对账会产生
+    大量假阳性。但"自报了却没有成品"是硬事实, 个数比对足够抓住它。
+    """
+    out = {}
+    for d in declared or []:
+        m = re.match(r"^\s*([图表])", str(d or ""))
+        if m:
+            out[m.group(1)] = out.get(m.group(1), 0) + 1
+    return out
+
+
+def _declared_from_receipt(path):
+    """从 docx 旁的渲染回执里取自报清单（core 渲染时写, 键名 figures_declared）。
+
+    为什么要走回执: [FIGURES] 自报块渲染前就被剥掉了, docx 本体里根本看不到它;
+    只靠调用方传参的话, CLI 单独重审计一篇法学论文仍然会因为"0 图注 = 0 图片"判 ✅。
+    回执缺失(第三方/旧产物)时返回 None, 由调用方决定。
+    """
+    try:
+        with open(str(path) + ".report.json", encoding="utf-8") as f:
+            return json.load(f).get("figures_declared")
+    except Exception:
+        return None
+
+
+def audit_docx_only(path, ptype, declared=None):
+    if declared is None:
+        declared = _declared_from_receipt(path)
     paras, tables, imgs = load_docx(path)
     from docx import Document
     doc = Document(path)
@@ -225,6 +256,7 @@ def audit_docx_only(path, ptype):
     _REF_SENT = re.compile(r"显示|如下|所示|可知|可以看出|中可|给出|列出|反映了|表明")
     n_figcaps = 0   # 识别到的图注条数
     n_figrefs = 0   # 正文/表格里出现的图编号引用条数(去重)
+    n_caps_by_kind = {}  # 各类型图注条数(自报对账用)
     for kind in ("图", "表"):
         caps = []          # [(line_idx, C, N_or_None, full)]
         for i, p in enumerate(paras):
@@ -289,11 +321,41 @@ def audit_docx_only(path, ptype):
             n_figrefs = len(refs)
             if n_figcaps and abs(n_figcaps - n_img) > 0:
                 res["problems"].append(f"图注{n_figcaps}个vs图片{n_img}张不匹配")
+        n_caps_by_kind[kind] = len(caps)
     res["stats"]["tables"] = len(tables)
     # 图检查覆盖条目=图片对象+图注行+图引用: 旧产物图注是裸标题(无"图N"编号)时
     # cap 与 ref 都可能为 0, 但 6 张图仍被逐张核对过; 只记图注数会伪装成"没检查"。
     res["checked"]["figures"] = n_img + n_figcaps + n_figrefs
     res["checked"]["tables"] = len(tables)
+
+    # ---- 自报图表对账(P1-3, 2026-12-14 法学实锤) ----
+    # 法学自报"图5-1/表5-1/表3-1", 正文一个标签都没有, 图注0=图片0 被判 ✅——这是
+    # "0=0"的空过, 不是通过。只要自报了某类图表而该类成品图注为 0, 就必须报出来。
+    dec = _declared_counts(declared)
+    for kind in ("图", "表"):
+        if dec.get(kind) and not n_caps_by_kind.get(kind):
+            res["problems"].append(f"自报{kind}{dec[kind]}个但成品无任何{kind}注")
+    if dec:
+        res["checked"]["declared"] = sum(dec.values())
+
+    # ---- 表格截断检测(P0-2, 2026-12-14 管理实锤) ----
+    # 管理 2/8 张表渲染后只剩"表头+1行"(表5-2/表5-3), 旧审计只查单列/占比/引用,
+    # 判 ✅ 照样交付。这里补两条最稳的形态判据: ①行数<=2 且列数>=2(只剩表头+1行);
+    # ②空占位率>30%(列塌陷)。只报问题、不直接判死——2 行表在"单一维度两行对照"时
+    # 是合法的(manage 样稿表2), 真正确凿的"渲染残缺"证据是渲染回执 tables.failed,
+    # 由 quality_gate 判 hard 阻断。宁可多报一条让人看见, 不静默放过。
+    for ti, tbl in enumerate(tables):
+        if not tbl:
+            continue
+        nrows, ncols = len(tbl), len(tbl[0] or [])
+        cells = [c for row in tbl[1:] for c in row]
+        empty = sum(1 for c in cells if not (c or "").strip())
+        rate = (100.0 * empty / len(cells)) if cells else 0.0
+        title = ((tbl[0][0] if tbl[0] else "") or f"表{ti+1}")[:14]
+        if nrows <= 2 and ncols >= 2:
+            res["problems"].append(f"表格疑似截断{title}(仅{nrows}行×{ncols}列)")
+        elif nrows >= 3 and rate > 30:
+            res["problems"].append(f"表格空占位率过高{title}({rate:.0f}%>30%)")
 
     # ---- 表格占比 ----
     n_pct = 0
@@ -337,8 +399,11 @@ def audit_docx_only(path, ptype):
         res["stats"].update(_law_checks(paras, text, res))
 
     # ---- 判级: 结构性缺陷阻断, 版式类警告 ----
+    # "自报…但成品无"是"自报与实际不符"的硬事实(法学空过), 必须阻断;
+    # "表格疑似截断/空占位率过高"只判 ⚠️(形态可疑, 确凿证据在渲染回执)。
     hard = re.search(r"空白图|缺摘要|缺关键词|缺目录|参考文献不足|占位残留|封面缺字段|"
                      r"引用失配|编号不连续|双重编号|无法解析|"
+                     r"自报图|自报表|"
                      r"法学正文不足|法学摘要字数|法学关键词数|缺案例来源|缺案号", ";".join(res["problems"]))
     if hard:
         res["verdict"] = "❌"

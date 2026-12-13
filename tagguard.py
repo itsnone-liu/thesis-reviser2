@@ -136,6 +136,68 @@ def _parse_attrs(raw: str) -> dict:
     return dict(re.findall(r'(\w+)=["\u201c\u201d\']([^"\u201c\u201d\']*)["\u201c\u201d\']', raw))
 
 
+# ==================== 1b. 裸子标签块 / 裸编号行清理 ====================
+# 2026-12-14 E2E 实锤(土木): LLM 把 <drawing/> 展开成"多行结构化块", 且整行都缺
+# 右尖括号, 于是 <caption …</caption、<grid …/、<note …</note 这些**子标签**行既不是
+# 合法标签(_VALID_TAGS 里没有它们), 也不会被 _scan_tag_spans 命中, 最后被当普通正文
+# 排进 docx: 图注变成"图1-1 结构标准层…"+"裸图1-1"两条, 审计报
+# 「图注编号重复/章节编号不连续/图注10个vs图片9张」。
+# 处置原则: 只按"行首是结构化子标签名"判定, 整行丢弃——正文中文句子不会以 "<name"
+# 开头, 所以这条判据不会误删正文; 表格/图表本体的标签名不在表内, 也不会被误删。
+_SUBTAG_NAMES = (
+    "description", "annotation", "dimension", "columns", "legend", "labels",
+    "caption", "headers", "header", "points", "layers", "series", "values",
+    "notes", "title", "grid", "axes", "axis", "column", "beams", "label",
+    "style", "scale", "ticks", "group", "layer", "source", "units", "items",
+    "element", "marker", "arrow", "dims", "note", "data", "rows", "bars",
+    "line", "text", "unit", "tick", "item", "pie", "row", "bar", "x", "y",
+)
+# (?![A-Za-z0-9]) 而不是 \b: 中文与 ASCII 都算 \w, "<note柱网尺寸" 在 \b 下不成立
+_ORPHAN_SUBTAG_LINE = re.compile(
+    r"^[ \t\u3000]*</?(?:%s)(?![A-Za-z0-9])[^\n]*$"
+    % "|".join(_SUBTAG_NAMES), re.M)
+
+
+def strip_orphan_subtag_lines(text: str):
+    """丢弃"多行结构化块缺 >"残留的裸子标签行。返回 (新文本, 丢弃行数)。
+
+    只删整行、保留换行, 不碰任何行内正文; 合法标签(chart/table/drawing)不受影响。
+    """
+    if not text or "<" not in text:
+        return text, 0
+    out, n = [], 0
+    for line in text.splitlines(True):
+        body = line.rstrip("\r\n")
+        if _ORPHAN_SUBTAG_LINE.match(body):
+            n += 1
+            out.append("\n" if line.endswith("\n") else "")
+            continue
+        out.append(line)
+    return "".join(out), n
+
+
+# 独占一行的裸图表编号("图1-1"/"表3-2"): LLM 把 {FIG:fig-1} 单独写在段落里, 编号替换后
+# 就变成一个孤零零的"图1-1"段落——它长得跟图注一模一样, 审计会把它当第二条图注(实测
+# 土木重复编号(1,1)+章节序列[1,2,1])。正文里的真引用一定带句子(如"如图1-1所示"), 所以
+# "整段只有一个编号"必然是残留占位行。空成等长空格: 长度不变, 已算好的标签位置不失效。
+_BARE_REF_LINE = re.compile(
+    r"^[ \t\u3000]*[图表]\s*\d{1,2}(?:\s*[-–—]\s*\d{1,2})?[ \t\u3000]*$", re.M)
+
+
+def strip_bare_ref_lines(text: str):
+    """把"整行只有一个图表编号"的残留占位行空成等长空格。返回 (新文本, 清理行数)。"""
+    if not text or not text.strip():
+        return text, 0
+    n = 0
+
+    def _blank(m):
+        nonlocal n
+        n += 1
+        return re.sub(r"[^\n]", " ", m.group(0))
+
+    return _BARE_REF_LINE.sub(_blank, text), n
+
+
 # ==================== 2. 各类型校验器 ====================
 
 # 图表类型别名（中文/常见写法 → 引擎识别名）。引擎只认 bar/line/pie/stacked/gantt/
@@ -479,7 +541,16 @@ def audit_and_repair(text: str):
         "fixed": {"typos": 0, "unclosed": 0, "repaired": 0, "degraded": 0, "dropped": 0},
         "details": {"charts": [], "tables": [], "drawings": []},
     }
-    if not text or "<" not in text:
+    if not text:
+        return text, report
+    # 裸子标签块与裸编号行必须先清: 它们不是合法标签, 留着就会当正文排进 docx
+    text, n_sub = strip_orphan_subtag_lines(text)
+    if n_sub:
+        report["fixed"]["orphan_subtags"] = n_sub
+    text, n_bare = strip_bare_ref_lines(text)
+    if n_bare:
+        report["fixed"]["bare_refs"] = n_bare
+    if "<" not in text:
         return text, report
 
     spans = _scan_tag_spans(text)
@@ -579,7 +650,7 @@ def _strip_abstract_zone_tags(text: str):
 def render_report_text(report: dict) -> str:
     """把报告渲染成一行人类可读摘要（用于进度日志）"""
     s = report["scanned"]; f = report["fixed"]
-    if not any(s.values()):
+    if not any(s.values()) and not (f.get("orphan_subtags") or f.get("bare_refs")):
         return ""
     parts = [f"标签守卫: chart {s['chart']} / table {s['table']} / drawing {s['drawing']}"]
     fixes = []
@@ -589,6 +660,9 @@ def render_report_text(report: dict) -> str:
     if f["repaired"]: fixes.append(f"修复{f['repaired']}")
     if f["degraded"]: fixes.append(f"降级{f['degraded']}")
     if f["dropped"]: fixes.append(f"剔除{f['dropped']}")
+    # 裸子标签块/裸编号行是"当正文排进docx"的残留, 必须在摘要里可见(不能静默消失)
+    if f.get("orphan_subtags"): fixes.append(f"丢裸子标签块{f['orphan_subtags']}行")
+    if f.get("bare_refs"): fixes.append(f"清裸编号行{f['bare_refs']}")
     if fixes:
         parts.append("→ " + " ".join(fixes))
     return " ".join(parts)

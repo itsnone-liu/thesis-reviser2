@@ -356,8 +356,19 @@ def apply_placeholders(text: str, els, reg: dict):
 
 
 def strip_residual_placeholders(text: str) -> str:
-    """清掉无法解析的占位符记号(回退路径用), 避免 docx 里出现字面量 "{TAB:tbl-99}"。"""
-    return _PLACEHOLDER.sub("", text or "")
+    """无法解析的占位符 → 可读编号退化(图1/表1), 不再清成空串。
+
+    为什么改(2026-12-14 法学实锤): 直接清成空串会把"如{FIG:fig-1}所示"变成"如所示"——
+    一个语义断裂的病句(docx 里实测 2 处)。退化成"图1/表1"既不产生断句, 又让审计的
+    引用对账能看见它(悬空引用会被报出来), 不会静默消失; 保留字面量 {FIG:fig-1} 则
+    审计完全不认, 会把"图根本不存在"的论文判成 ✅(空过)。
+    """
+    def _repl(m):
+        kind = "图" if (m.group(1) or "").upper() == "FIG" else "表"
+        num = re.search(r"(\d{1,3})", m.group(2) or "")
+        return f"{kind}{num.group(1) if num else 1}"
+
+    return _PLACEHOLDER.sub(_repl, text or "")
 
 
 def _iter_refs(text: str, masked=None):
