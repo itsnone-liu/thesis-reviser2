@@ -3277,7 +3277,9 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
 
     # 图表编号registry: 正文引用是章节式(图5-1)时, 图注编号必须跟章节走,
     # 否则标签顺序编号(id=1..12)渲染出的"图1"与正文引用全数悬空
-    from figure_registry import build_registry, registry_summary
+    from figure_registry import (build_registry, registry_summary,
+                                 apply_placeholders, strip_residual_placeholders,
+                                 fix_unbound_refs)
     _registry = build_registry(full_text, els)
     _fig_labels = _registry.get("labels", {})
     _rs = registry_summary(_registry)
@@ -3286,8 +3288,44 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
     if _registry.get("unbound_refs"):
         print(f"  ⚠ [图表registry] 引用无对应标签: {_registry['unbound_refs'][:6]}")
 
-    # 2026-11-27: 有图表却没有任何正文引用 → 在标签前补引用句, 消除"有图无引用"失配
-    from figure_registry import ensure_refs, fix_unbound_refs
+    # 占位符协议({FIG:fig-2}/{TAB:tbl-3})优先于自由编号改写: 占位符是写作者显式
+    # 指定的 key, 按 registry 最终编号确定性替换即可, 不必让 LLM 自己算编号。
+    # 非法 key 不报错: 整篇回退到下面的自由编号改写路径。
+    _ph_text, _ph = apply_placeholders(full_text, els, _registry)
+    if _ph["residual"]:
+        print(f"  ⚠ [图表引用] 占位符key无法解析, 回退自由编号改写: {_ph['residual'][:6]}")
+        _ph_text, _ph = strip_residual_placeholders(full_text), {"replaced": 0}
+    if _ph_text != full_text:
+        if _ph.get("replaced"):
+            print(f"  [图表引用] 占位符替换 {_ph['replaced']} 处: {_ph.get('sample')}")
+        else:
+            print("  [图表引用] 已清除无法解析的占位符记号")
+        full_text = _ph_text
+        charts = tolerant_extract_charts(full_text)
+        tables = tolerant_extract_tables(full_text)
+        drawings = tolerant_extract_drawings(full_text)
+        els = ([(c["start_pos"], c["end_pos"], "chart", c) for c in charts]
+               + [(t["start_pos"], t["end_pos"], "table", t) for t in tables]
+               + [(d["start_pos"], d["end_pos"], "drawing", d) for d in drawings])
+        els.sort(key=lambda x: x[0])
+        # 位置已变, 图注编号表必须随新 registry 重取, 否则图注丢掉"图C-N"前缀
+        _registry = build_registry(full_text, els)
+        _fig_labels = _registry.get("labels", {})
+    # 替换后自检: 正文不得残留 {FIG: / {TAB:(正常路径不触发, 兜住分隔符畸形等残留)
+    if strip_residual_placeholders(full_text) != full_text:
+        print("  ⚠ [图表引用] 仍有占位符残留, 已清除并重算编号")
+        full_text = strip_residual_placeholders(full_text)
+        charts = tolerant_extract_charts(full_text)
+        tables = tolerant_extract_tables(full_text)
+        drawings = tolerant_extract_drawings(full_text)
+        els = ([(c["start_pos"], c["end_pos"], "chart", c) for c in charts]
+               + [(t["start_pos"], t["end_pos"], "table", t) for t in tables]
+               + [(d["start_pos"], d["end_pos"], "drawing", d) for d in drawings])
+        els.sort(key=lambda x: x[0])
+        _registry = build_registry(full_text, els)
+        _fig_labels = _registry.get("labels", {})
+
+    # 自由编号改写: 章节式悬空引用 + 简单式(图2/表11)按所在章映射到本章真实编号
     _fixed_txt, _fixed_refs = fix_unbound_refs(full_text, _registry)
     if _fixed_refs:
         print(f"  [图表引用] 悬空引用改写 {len(_fixed_refs)} 处: {_fixed_refs[:6]}")
@@ -3300,22 +3338,8 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
                + [(d["start_pos"], d["end_pos"], "drawing", d) for d in drawings])
         els.sort(key=lambda x: x[0])
         _registry = build_registry(full_text, els)
-        _fig_labels = _registry.get("labels", {})
-    _new_text, _added = ensure_refs(full_text, els, _registry)
-    if _added:
-        print(f"  [图表引用] 自动补齐 {len(_added)} 处未引用: {_added[:6]}")
-        full_text = _new_text
-        charts = tolerant_extract_charts(full_text)
-        tables = tolerant_extract_tables(full_text)
-        drawings = tolerant_extract_drawings(full_text)
-        els = ([(c["start_pos"], c["end_pos"], "chart", c) for c in charts]
-               + [(t["start_pos"], t["end_pos"], "table", t) for t in tables]
-               + [(d["start_pos"], d["end_pos"], "drawing", d) for d in drawings])
-        els.sort(key=lambda x: x[0])
-        _registry = build_registry(full_text, els)
         # 位置已变, 图注编号表必须随新 registry 重取, 否则图注丢掉"图C-N"前缀
         _fig_labels = _registry.get("labels", {})
-        _rs = registry_summary(_registry)
 
     parts, le = [], 0
     for s, e, t, d in els:
