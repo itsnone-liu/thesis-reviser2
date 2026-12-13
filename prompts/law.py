@@ -32,11 +32,22 @@ REF_RULE = """【图表引用占位符协议 - 必须遵守】
    这类零信息量占位引用, 程序会判定为不合格引用
 """
 
+# 参考文献先行(T6): 章节 prompt 末尾注入"章节写作前已冻结"的真实文献清单。
+# 以前清单在全书写完后才组装, 各章 prompt 只有"[N]形式"的规则却看不到清单,
+# 产出正文 0 处标注; 这里以"一个常量 + 一个新参数"的形式补上清单, 不改动既有 prompt 文本。
+REF_INJECT_RULE = """
+【参考文献清单（正文引用请用 [N] 标注，N 为下列序号）】
+{refs}
+每条文献至少被引用一次；引用必须落在真正相关的论述句上，不要在段末机械堆标注，也不要引用与本章内容无关的文献。以上仅约束正文中的文献标注方式，不改变本章前述结构与输出格式要求。
+"""
+
+
 def build_chapter_prompt(title: str, case: dict, chapter: str, seq: int,
-                         word_limit: int, prev_summary: str = "") -> str:
+                         word_limit: int, prev_summary: str = "",
+                         refs_block: str = "") -> str:
     guide = CH_GUIDE.get(chapter, "按本章在论文中的功能组织论证。")
     ctx = f"\n【前文摘要(保持衔接, 勿重复)】\n{prev_summary[:1000]}\n" if prev_summary else ""
-    return f"""你是法学本科毕业论文写作者。论文题目: 《{title}》(案例分析型)。
+    prompt = f"""你是法学本科毕业论文写作者。论文题目: 《{title}》(案例分析型)。
 
 {build_case_block(case)}
 {ctx}
@@ -51,6 +62,10 @@ def build_chapter_prompt(title: str, case: dict, chapter: str, seq: int,
 - 正文引用文献必须写 [N] 形式；每条文献至少被引用一次；不得出现未被引用的文献条目。
 - 不得在当前章内写"第N章"来引用本章自身；应统一使用"本章"指代。
 """
+    # refs_block 为空时也要出现"参考文献清单"标题与引用规则, 保证单测/直调路径同样带上标注要求
+    prompt += REF_INJECT_RULE.replace(
+        "{refs}", refs_block.strip() or "（清单见文末参考文献区，请按其序号标注）")
+    return prompt
 
 def build_abstract_prompt(title: str, case: dict) -> str:
     return f"""你是法学本科毕业论文写作者。论文题目: 《{title}》。
@@ -81,11 +96,12 @@ CH_GUIDE_T2 = {
 }
 
 def build_chapter_prompt_t2(title: str, cluster: list, chapter: str, seq: int,
-                            word_limit: int, prev_summary: str = "") -> str:
+                            word_limit: int, prev_summary: str = "",
+                            refs_block: str = "") -> str:
     guide = CH_GUIDE_T2.get(chapter, "按本章在论文中的功能组织论证。")
     blocks = "\n\n".join(build_case_block(c) for c in cluster)
     ctx = f"\n【前文摘要(保持衔接, 勿重复)】\n{prev_summary[:1000]}\n" if prev_summary else ""
-    return f"""你是法学本科毕业论文写作者。论文题目: 《{title}》(规范分析型——由案例引出问题)。
+    prompt = f"""你是法学本科毕业论文写作者。论文题目: 《{title}》(规范分析型——由案例引出问题)。
 
 本篇论文的案例群素材如下(全部真实, 共{len(cluster)}案):
 {blocks}
@@ -101,6 +117,9 @@ def build_chapter_prompt_t2(title: str, cluster: list, chapter: str, seq: int,
 - 正文引用文献必须写 [N] 形式；每条文献至少被引用一次；不得出现未被引用的文献条目。
 - 不得在当前章内写"第N章"来引用本章自身；应统一使用"本章"指代。
 """
+    prompt += REF_INJECT_RULE.replace(
+        "{refs}", refs_block.strip() or "（清单见文末参考文献区，请按其序号标注）")
+    return prompt
 
 # ── 参考文献: 确定性真实清单(禁止LLM生成) ────────────────────────────
 def build_references(case: dict) -> list:

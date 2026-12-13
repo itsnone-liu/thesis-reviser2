@@ -1609,7 +1609,21 @@ def _generate_manage(profile: dict, update) -> str:
     keywords = call_llm(mg_kw_prompt(profile), max_tokens=200).strip()
     keywords = re.sub(r'^关键词[：:\s]*', '', keywords, flags=re.IGNORECASE).strip()
 
-    # 3. 逐章生成
+    # 3. 参考文献先行: 章节写作前先冻结清单(prompt/max_tokens/过滤/截断与原逻辑一致)。
+    #    此前清单在各章写完之后才生成, 写章节的 LLM 看不到序号, 正文自然 0 处 [N] 标注。
+    #    注入块的编号直接取自条目自带的 [N] 前缀, 与文末文献区编号完全一致。
+    update("正在生成参考文献...", 8)
+    refs_res = call_llm(mg_ref_prompt(profile), max_tokens=1500)
+    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
+            (r.strip()[0].isdigit() or r.strip().startswith('['))]
+    refs = refs[:15]
+    _ref_lines = []
+    for _i, _r in enumerate(refs, 1):
+        _mm = re.match(r'^\s*\[(\d+)\]\s*(.*)$', _r)
+        _ref_lines.append(f"[{_mm.group(1)}] {_mm.group(2)}" if _mm else f"[{_i}] {_r}")
+    refs_block = "\n".join(_ref_lines)
+
+    # 4. 逐章生成
     chapters_content = {}
     chapter_names = [n for n, _ in MG_CHAPTERS]
     total_chapters = len(chapter_names)
@@ -1622,7 +1636,7 @@ def _generate_manage(profile: dict, update) -> str:
             _card = build_fact_card(f"摘要\n{abstract}\n" + "\n".join(chapters_content.values()), "管理")
         except Exception as exc:
             raise RuntimeError(f"管理事实卡生成失败: {exc}") from exc
-        prompt = (mg_chapter_prompt(name, num, profile) + _card + FIGURES_DECL_RULE
+        prompt = (mg_chapter_prompt(name, num, profile, refs_block=refs_block) + _card + FIGURES_DECL_RULE
                   + ledger_block(led, f"第{num}章"))
         content = _call_llm_checked(prompt, max_tokens=MG_WORD_LIMITS.get(name, 1000) * 2,
                                     label=f"管理·第{num}章{name}")
@@ -1658,14 +1672,9 @@ def _generate_manage(profile: dict, update) -> str:
             raise RuntimeError(f"管理第{num}章检查点发现未解决冲突: {_errs}")
         chapters_content[name] = content
 
-    # 4. 参考文献
-    update("正在生成参考文献...", 88)
-    refs_res = call_llm(mg_ref_prompt(profile), max_tokens=1500)
-    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
-            (r.strip()[0].isdigit() or r.strip().startswith('['))]
-    refs = refs[:15]
+    # 5. 参考文献已在步骤3前移生成(refs 供各章注入与文末拼接共用)
 
-    # 5. 构建TOC
+    # 6. 构建TOC
     toc_lines = []
     for name, num in MG_CHAPTERS:
         toc_lines.append(f"第{num}章 {name}")
@@ -1719,7 +1728,20 @@ def _generate_design(profile: dict, update) -> str:
     # 3. 关键词
     keywords = call_llm(dj_kw_prompt(profile), max_tokens=200).strip()
 
-    # 4. 逐章生成
+    # 4. 参考文献先行: 章节写作前冻结清单(prompt/max_tokens/过滤/截断与原逻辑一致),
+    #    否则各章 LLM 看不到序号, 正文只能 0 处标注; 注入编号取自条目自带的 [N] 前缀。
+    update("正在生成参考文献...", 9)
+    refs_res = call_llm(dj_ref_prompt(profile), max_tokens=1500)
+    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
+            (r.strip()[0].isdigit() or r.strip().startswith('['))]
+    refs = refs[:15]
+    _ref_lines = []
+    for _i, _r in enumerate(refs, 1):
+        _mm = re.match(r'^\s*\[(\d+)\]\s*(.*)$', _r)
+        _ref_lines.append(f"[{_mm.group(1)}] {_mm.group(2)}" if _mm else f"[{_i}] {_r}")
+    refs_block = "\n".join(_ref_lines)
+
+    # 5. 逐章生成
     chapter_names = ["绪论", "理论基础", "问题发现与分析", "设计策略与方案", "总结与反思"]
     chapters_content = []
     total_ch = len(chapter_names)
@@ -1732,7 +1754,8 @@ def _generate_design(profile: dict, update) -> str:
             _card = build_fact_card(f"摘要\n{abstract}\n" + "\n".join(b for _, b in chapters_content), "设计")
         except Exception as exc:
             raise RuntimeError(f"设计事实卡生成失败: {exc}") from exc
-        prompt = dj_chapter_prompt(name, num, profile, outline) + _card + FIGURES_DECL_RULE + params_block(ple, f"第{num}章")
+        prompt = (dj_chapter_prompt(name, num, profile, outline, refs_block=refs_block)
+                  + _card + FIGURES_DECL_RULE + params_block(ple, f"第{num}章"))
         content = _call_llm_checked(prompt, max_tokens=SJ_WORD_LIMITS.get(name, 1000) * 2,
                                     label=f"设计·第{num}章{name}")
         content = clean_text(content)
@@ -1764,14 +1787,9 @@ def _generate_design(profile: dict, update) -> str:
         if len(new_chapters) == len(chapter_names):
             chapters_content = new_chapters
 
-    # 6. 参考文献
-    update("正在生成参考文献...", 93)
-    refs_res = call_llm(dj_ref_prompt(profile), max_tokens=1500)
-    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
-            (r.strip()[0].isdigit() or r.strip().startswith('['))]
-    refs = refs[:15]
+    # 7. 参考文献已在步骤4前移生成(refs 供各章注入与文末拼接共用)
 
-    # 7. TOC
+    # 8. TOC
     toc_lines = []
     for i, (name, content) in enumerate(chapters_content):
         toc_lines.append(f"第{i+1}章 {name}")
@@ -1964,6 +1982,19 @@ def _generate_mechanical(profile: dict, update) -> str:
     update("正在生成关键词...", 10)
     keywords = call_llm(mc_kw_prompt(profile), max_tokens=200).strip()
 
+    # 参考文献先行: 章节写作前冻结清单(prompt/max_tokens/过滤/截断与原逻辑一致),
+    # 否则各章 LLM 看不到序号, 正文只能 0 处标注; 注入编号取自条目自带的 [N] 前缀。
+    update("正在生成参考文献...", 11)
+    refs_res = call_llm(mc_ref_prompt(profile), max_tokens=1500)
+    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
+            (r.strip()[0].isdigit() or r.strip().startswith('['))]
+    refs = refs[:15]
+    _ref_lines = []
+    for _i, _r in enumerate(refs, 1):
+        _mm = re.match(r'^\s*\[(\d+)\]\s*(.*)$', _r)
+        _ref_lines.append(f"[{_mm.group(1)}] {_mm.group(2)}" if _mm else f"[{_i}] {_r}")
+    refs_block = "\n".join(_ref_lines)
+
     chapter_names = ["概述", "原理与方案分析", "总体设计", "关键部件设计", "计算与校核", "总结"]
     chapters_content = []
     total_ch = len(chapter_names)
@@ -1976,7 +2007,8 @@ def _generate_mechanical(profile: dict, update) -> str:
             _card = build_fact_card(f"摘要\n{abstract}\n" + "\n".join(b for _, b, _ in chapters_content), "机械")
         except Exception as exc:
             raise RuntimeError(f"机械事实卡生成失败: {exc}") from exc
-        prompt = mc_chapter_prompt(name, num, profile, outline, machine_spec) + _card + FIGURES_DECL_RULE + params_block(ple, f"第{num}章")
+        prompt = (mc_chapter_prompt(name, num, profile, outline, machine_spec, refs_block=refs_block)
+                  + _card + FIGURES_DECL_RULE + params_block(ple, f"第{num}章"))
         content = _call_llm_checked(prompt, max_tokens=MC_WORD_LIMITS.get(name, 1000) * 3,
                                     label=f"机械·第{num}章{name}")
         content = clean_text(content)
@@ -2013,12 +2045,7 @@ def _generate_mechanical(profile: dict, update) -> str:
             raise RuntimeError(f"机械章节检查点不可用: {exc}") from exc
         chapters_content.append((name, body, chapter_json))
 
-    update("正在生成参考文献...", 93)
-    refs_res = call_llm(mc_ref_prompt(profile), max_tokens=1500)
-    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
-            (r.strip()[0].isdigit() or r.strip().startswith('['))]
-    refs = refs[:15]
-
+    # 参考文献已前移生成(refs 供各章注入与文末拼接共用)
     toc_lines = []
     for i, (name, body, _chapter_json) in enumerate(chapters_content):
         toc_lines.append(f"第{i+1}章 {name}")
@@ -2073,6 +2100,19 @@ def _generate_civil(profile: dict, update) -> str:
         abstract = parts[0].strip()
         keywords = "关键词" + parts[1] if len(parts) > 1 else ""
 
+    # 参考文献先行: 章节写作前冻结清单(prompt/max_tokens/过滤/截断与原逻辑一致),
+    # 否则各章 LLM 看不到序号, 正文只能 0 处标注; 注入编号取自条目自带的 [N] 前缀。
+    update("正在生成参考文献...", 9)
+    refs_res = call_llm(cv_ref_prompt(profile), max_tokens=1200)
+    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
+            (r.strip()[0].isdigit() or r.strip().startswith('['))]
+    refs = refs[:15]
+    _ref_lines = []
+    for _i, _r in enumerate(refs, 1):
+        _mm = re.match(r'^\s*\[(\d+)\]\s*(.*)$', _r)
+        _ref_lines.append(f"[{_mm.group(1)}] {_mm.group(2)}" if _mm else f"[{_i}] {_r}")
+    refs_block = "\n".join(_ref_lines)
+
     chapters_content = []
     chapter_names = [name for name, _ in outline]
     total_ch = len(chapter_names) or 1
@@ -2082,7 +2122,7 @@ def _generate_civil(profile: dict, update) -> str:
         pct = 10 + int((idx + 0.5) / total_ch * 75)
         update(f"正在生成第{num}章 {name}...", pct)
         card = build_fact_card(acc, "土木")
-        prompt = (cv_chapter_prompt(name, num, profile, outline) + card
+        prompt = (cv_chapter_prompt(name, num, profile, outline, refs_block=refs_block) + card
                   + params_block(ple, f"第{num}章"))
         content = _call_llm_checked(prompt, max_tokens=CIV_WORD_LIMITS.get(name, 1000) * 2,
                                     label=f"土木·第{num}章{name}")
@@ -2110,12 +2150,7 @@ def _generate_civil(profile: dict, update) -> str:
         content = _param_gate(content, ple, num, update, f"第{num}章{name}参数对账")
         chapters_content.append((name, content))
 
-    update("正在生成参考文献...", 92)
-    refs_res = call_llm(cv_ref_prompt(profile), max_tokens=1200)
-    refs = [r.strip() for r in refs_res.split('\n') if r.strip() and
-            (r.strip()[0].isdigit() or r.strip().startswith('['))]
-    refs = refs[:15]
-
+    # 参考文献已前移生成(refs 供各章注入与文末拼接共用)
     toc_lines = []
     for i, (name, content) in enumerate(chapters_content):
         toc_lines.append(f"第{i+1}章 {name}")
@@ -2277,7 +2312,19 @@ def _generate_law(profile: dict, update) -> str:
     keywords = clean_text(call_llm(lw_kw_prompt(title, abstract), max_tokens=120)).strip()
     keywords = re.sub(r'^关键词[：:\s]*', '', keywords).strip()
 
-    # 3. 逐章生成(素材注入)
+    # 3. 参考文献先行: 法学清单不经过LLM(确定性真实清单), 提前组装并注入各章prompt,
+    #    让正文有 [N] 可引; 编号与文末 `[{i}] {r}` 的拼接方式完全一致。
+    update("正在组装参考文献...", 9)
+    refs = lw_build_refs(case if law_type == "T1" else (cluster[0] if cluster else {}))
+    if law_type == "T2":
+        for c in cluster[1:]:
+            no = str(c.get("案号", "")).replace("指导案例", "")
+            nm = str(c.get("名称", ""))
+            if no and nm:
+                refs.append(f"最高人民法院指导性案例{no}: {nm}.")
+    refs_block = "\n".join(f"[{_i}] {_r}" for _i, _r in enumerate(refs, 1))
+
+    # 4. 逐章生成(素材注入)
     chapters_content = []
     total_ch = len(chapters_tbl)
     prev = ""
@@ -2291,10 +2338,12 @@ def _generate_law(profile: dict, update) -> str:
         except Exception as exc:
             raise RuntimeError(f"法学事实卡生成失败: {exc}") from exc
         if law_type == "T2":
-            prompt = (lw_chapter_prompt_t2(title, cluster, name, num, limit, prev) + _card
+            prompt = (lw_chapter_prompt_t2(title, cluster, name, num, limit, prev,
+                                           refs_block=refs_block) + _card
                       + FIGURES_DECL_RULE + case_block(cled))
         else:
-            prompt = (lw_chapter_prompt(title, case, name, num, limit, prev) + _card
+            prompt = (lw_chapter_prompt(title, case, name, num, limit, prev,
+                                        refs_block=refs_block) + _card
                       + FIGURES_DECL_RULE + case_block(cled))
         content = _call_llm_checked(prompt, max_tokens=max(4096, int(limit * 2.2)),
                                     label=f"法学·第{num}章{name}")
@@ -2318,17 +2367,9 @@ def _generate_law(profile: dict, update) -> str:
         chapters_content.append((name, num, content))
         prev = f"{name}: " + content[:800]
 
-    # 4. 参考文献(确定性真实清单)
-    update("正在组装参考文献...", 88)
-    refs = lw_build_refs(case if law_type == "T1" else (cluster[0] if cluster else {}))
-    if law_type == "T2":
-        for c in cluster[1:]:
-            no = str(c.get("案号", "")).replace("指导案例", "")
-            nm = str(c.get("名称", ""))
-            if no and nm:
-                refs.append(f"最高人民法院指导性案例{no}: {nm}.")
+    # 5. 参考文献已在步骤3前移组装(refs 供各章注入与文末拼接共用)
 
-    # 5. TOC(同经管: 章+二级+三级缩进)
+    # 6. TOC(同经管: 章+二级+三级缩进)
     toc_lines = []
     for name, num, content in chapters_content:
         toc_lines.append(f"第{num}章 {name}")

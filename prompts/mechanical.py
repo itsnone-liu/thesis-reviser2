@@ -310,7 +310,18 @@ JSON字段建议至少包含：
 """
 
 
-def build_chapter_prompt(chapter_name: str, chapter_num: int, profile: dict, outline: dict = None, machine_spec=None) -> str:
+# 参考文献先行(T6): 章节 prompt 末尾注入"章节写作前已冻结"的真实文献清单。
+# 以前清单在全书写完后才生成, 各章 prompt 只有"[N]形式"的规则却看不到清单,
+# 产出正文 0 处标注; 这里以"一个常量 + 一个新参数"的形式补上清单, 不改动既有 prompt 文本。
+REF_INJECT_RULE = """
+【参考文献清单（正文引用请用 [N] 标注，N 为下列序号）】
+{refs}
+每条文献至少被引用一次；引用必须落在真正相关的论述句上，不要在段末机械堆标注，也不要引用与本章内容无关的文献。以上仅约束正文中的文献标注方式，不改变本章前述结构与输出格式要求。
+"""
+
+
+def build_chapter_prompt(chapter_name: str, chapter_num: int, profile: dict, outline: dict = None,
+                         machine_spec=None, refs_block: str = "") -> str:
     """构造机械设计类单章节提示词"""
     title = profile.get("title", "")
     mech_object = profile.get("mech_object") or profile.get("company", "")
@@ -422,6 +433,9 @@ def build_chapter_prompt(chapter_name: str, chapter_num: int, profile: dict, out
 8. 如果没有图纸，figures 仍然必须是空数组 []，不能省略
 
 只输出上述内容，不要输出"第{chapter_num}章"字样，不要输出其他说明。"""
+    # refs_block 为空时也保留"清单/标注"规则, 保证直调路径同样带上引用要求
+    prompt += REF_INJECT_RULE.replace(
+        "{refs}", refs_block.strip() or "（清单见文末参考文献区，请按其序号标注）")
     return prompt
 
 
