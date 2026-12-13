@@ -145,17 +145,156 @@ def _repair_civil_figure_declarations(txt: str) -> str:
     2026-09-09 验收教训：LLM 常把"表2-1 标准层主要功能房间一览表"写成孤立
     注行却不产出 <table> 标签；旧逻辑在首个引用前另插通用占位表"表N-M 土木
     工程计算表"，孤立注行原样保留 → 同号表注×2 → 审计"表注编号重复"❌。
-    现在孤立注行就地转成以【注行真实标题】命名的标签；与已声明标签同号的
-    孤立注行(重复注)删除；纯正文引用缺声明的仍按原方式补通用标签。
+    2026-12-14(T8) 内容真实收口：给表"补声明"只能补出
+    header="项目,数值" rows="正文已引用项目,详见正文计算" 的空壳——它的字面意思
+    就是"这张表没有数据，去正文看"，审计判"表格空占位率过高"，读者拿到的是
+    形式主义。正文没有这张表的数据，说明 LLM 本来就产不出它（真有数据它会带
+    data 属性）；从散落句子里硬凑，只会把不相干的数值塞进错误的表头，比缺一张表
+    更糟。故表一律不注入：孤立表注行删除、正文"见表X-N"改写为纯叙述、[FIGURES]
+    自报清单同步删行（自报=实产，否则渲染对账又报"自报缺标签"绕回补表）。
+    图仍按原方式补确定性 drawing 声明（图纸图像由渲染端生成/占位，不在本函数）。
+    局部工具函数刻意定义在函数内：验收用 AST 只抽本函数单独执行，外部依赖会 NameError。
     """
     import re
     if "土木" not in txt[:3000] and "<drawing" not in txt:
         return txt
+
+    # ---- 局部工具(见上方 docstring 末句) ----
+    _SHELL_HINTS = ("详见正文计算", "正文已引用项目", "见正文计算", "详见正文", "同正文")
+
+    def _strip_shell_tables(s: str) -> str:
+        """拆掉"没有数据"的表标签：rows/data 只有占位话术，或表头之外全空。
+
+        判据刻意窄到只认占位话术/空载荷：定性对照表(优点/缺点)也是真内容，
+        不能因为"没有数字"就删。历史 repair 空壳表也在此一并清除。
+        """
+        def _one(m):
+            tag = m.group(0)
+            vals = " ".join(x.group(1) for x in re.finditer(r'(?:rows|data)="([^"]*)"', tag))
+            drop = any(h in vals for h in _SHELL_HINTS)
+            if not drop and not re.sub(r"[\s,，;；]", "", vals):
+                drop = True          # 除表头外一个单元格都没有
+            return "" if drop else tag
+        return re.sub(r"<table\b[^>]*/>", _one, s)
+
+    def _split_tags(seg: str):
+        """正文/标签分段：只改标签外的文字，绝不碰 title/rows 属性里的编号。"""
+        return re.split(r"(<[^>]*>)", seg)
+
+    def _rewrite_table_refs(s: str, nums) -> str:
+        """把"见表X-N"改写成纯叙述：不补假表，也不写"详见正文"这类空话。
+
+        直接删表号会留下"…配置见表5-1。"(审计=表引用失配)，连"见"一起删又会剩
+        "，。"，所以按"见/如/参见+表号[+所示]"整段删，再收标点与行尾悬空的连接词。
+        只做减法，不新增任何事实陈述。
+        """
+        labels = []
+        for num in nums:
+            mm = re.match(r"\s*(\d{1,2})\s*[-–—]\s*(\d{1,3})\s*$", str(num))
+            if mm:
+                labels.append((mm.group(1), mm.group(2)))
+        if not labels:
+            return s
+
+        def _pat(c, n):
+            return rf"表\s*{c}\s*[-–—]\s*{n}(?!\d)"
+
+        def _fix(chunk: str) -> str:
+            for c, n in labels:
+                p = _pat(c, n)
+                # ① "见表5-1(所示)" / "如表5-1所示" / "详见表5-1所列" 整段删
+                chunk = re.sub(rf"[，、；：]?\s*(?:如|详见|见|参见)\s*{p}\s*(?:所示|所列|中)?",
+                               "", chunk)
+                # ② 只剩表号的"表5-1所示/所列"
+                chunk = re.sub(rf"[，、；：]?\s*{p}\s*(?:所示|所列)", "", chunk)
+                # ③ "表5-1中给出了…" → "正文中给出了…"(保留句子骨架，不加新事实)
+                chunk = re.sub(rf"{p}\s*中", "正文中", chunk)
+                # ④ 兜底 "表5-1给出了…" → "正文给出了…"
+                chunk = re.sub(p, "正文", chunk)
+            for a, b in (("，。", "。"), ("；。", "。"), ("、。", "。"), ("：。", "。"),
+                         ("，；", "；"), ("；，", "；"), ("，，", "，"), ("、，", "，"),
+                         ("，、", "、"), ("。。", "。")):
+                while a in chunk:
+                    chunk = chunk.replace(a, b)
+            chunk = re.sub(r"[，、；：]\s*$", "", chunk)          # 行尾悬空标点
+            chunk = re.sub(r"(?:参见|详见|见|如)\s*$", "", chunk)  # 行尾悬空连接词
+            return chunk
+
+        out = []
+        # [FIGURES] 里"表5-1 标题"是自报行，不是正文引用；改它会毁掉清单格式
+        for seg in re.split(r"(\[FIGURES\]\s*.*?\[/FIGURES\])", s, flags=re.S):
+            if seg.startswith("[FIGURES]"):
+                out.append(seg)
+                continue
+            # 按整段(而不是逐行)改写：删掉注入标签后引用会跨行残留
+            # ("…配置见\n\n表5-1。")，逐行处理会把"见"和表号拆开，只剩悬空的"见"。
+            parts = _split_tags(seg)
+            for i, piece in enumerate(parts):
+                if piece.startswith("<"):
+                    continue
+                if any(re.search(_pat(c, n), piece) for c, n in labels):
+                    parts[i] = _fix(piece)
+            new = "".join(parts)
+            # 只带标点的残行并回上一行，别把句号单独留成一段
+            new = re.sub(r"[ \t]*\n[ \t]*\n[ \t]*(?=[。，；：])", "", new)
+            new = "\n".join(
+                "" if (ln.strip() and not re.search(r"[\u4e00-\u9fa5A-Za-z0-9]", ln)) else ln
+                for ln in new.split("\n"))
+            out.append(new)
+        return "".join(out)
+
+    def _drop_manifest_lines(s: str, nums) -> str:
+        """[FIGURES] 自报清单同步删掉被放弃的表：自报=实产。
+
+        不删的话渲染对账会报"自报但无标签"，闸门再走一轮补表，又绕回空壳表。
+        """
+        want = set()
+        for num in nums:
+            mm = re.match(r"\s*(\d{1,2})\s*[-–—]\s*(\d{1,3})\s*$", str(num))
+            if mm:
+                want.add(f"{int(mm.group(1))}-{int(mm.group(2))}")
+        if not want:
+            return s
+
+        def _blk(m):
+            keep = []
+            for ln in m.group(2).split("\n"):
+                mm = re.match(r"^\s*表\s*(\d{1,2})\s*[-–—]\s*(\d{1,3})\s", ln)
+                if mm and f"{int(mm.group(1))}-{int(mm.group(2))}" in want:
+                    continue
+                keep.append(ln)
+            return m.group(1) + "\n".join(keep) + m.group(3)
+        return re.sub(r"(\[FIGURES\])(.*?)(\[/FIGURES\])", _blk, s, flags=re.S)
+
     # 清理旧版本追加的自描述补丁，避免历史正文在重试时累积双重编号。
     txt = re.sub(r'<drawing[^>]*id="repair-[^"]+"[^>]*/>', "", txt)
     txt = re.sub(r'<table[^>]*id="repair-[^"]+"[^>]*/>', "", txt)
+    txt = _strip_shell_tables(txt)
     declared = set(re.findall(r'<drawing[^>]*title=["\']图(\d+-\d+)', txt))
     declared_tables = set(re.findall(r'<table[^>]*title=["\']表(\d+-\d+)', txt))
+
+    def _table_exists(num: str) -> bool:
+        """该编号的表到底有没有产出。三种情况都算"有"：
+        ① 标签标题带编号(declared_tables)；② 标题里含该编号；③ 标签标题与
+        [FIGURES] 自报清单里"表C-N 标题"的标题部分一致(渲染端会补编号)。
+        判"有"必须保守：删掉一张真表的正文引用，会留下无人引用的孤儿表；
+        而多留一条引用只是 warn，闸门还能补。"""
+        if num in declared_tables:
+            return True
+        mm = re.match(r"(\d+)-(\d+)$", str(num))
+        if not mm:
+            return False
+        if re.search(rf'<table\b[^>]*title="[^"]*?(?<!\d){mm.group(1)}\s*[-–—]\s*{mm.group(2)}(?!\d)',
+                     txt):
+            return True
+        want = re.sub(r"\s+", "", manifest_titles.get(f"表{num}") or "")
+        if not want:
+            return False
+        for tm in re.finditer(r'<table\b[^>]*title="([^"]*)"', txt):
+            got = re.sub(r"\s+", "", tm.group(1))
+            if got and (got == want or got.endswith(want) or want.endswith(got)):
+                return True
+        return False
 
     # [FIGURES]自报清单在渲染时整块剥离(core.py 0908修复)，绝不能把标签转进去；
     # 但它是"真实标题"的矿藏——插入补齐标签时优先用清单里的原名，不再用通用占位名。
@@ -173,6 +312,7 @@ def _repair_civil_figure_declarations(txt: str) -> str:
     lines = masked.split("\n")   # 与txt行号对齐(用空行占位保持行号)
     converted = []
     drop_idx = set()
+    dropped_tables = set()   # 正文无数据可支撑、就地放弃的表号(引用/自报清单稍后同步清)
     for i, ln in enumerate(lines):
         s = ln.strip()
         if not s or s.startswith("<") or s.endswith(("。", "，", "；", "：", "！", "？")):
@@ -184,18 +324,22 @@ def _repair_civil_figure_declarations(txt: str) -> str:
         declared_set = declared if kind == "图" else declared_tables
         if num in declared_set:
             drop_idx.add(i)          # 重复注行：已声明同号标签，标签渲染自带注
+        elif kind == "表":
+            # 表注行背后没有数据：删注行，不补假表(T8 判据: 宁可少一张表)
+            drop_idx.add(i)
+            if not _table_exists(num):
+                dropped_tables.add(num)
         else:
             converted.append((i, kind, num, f"{kind}{num} {title_body}"))
             declared_set.add(num)
     next_id = 100
     for i, kind, num, real_title in converted:
-        if kind == "表":
-            lines[i] = (f'<table id="repair-{next_id}" title="{real_title}" '
-                        f'header="项目,数值" rows="正文已引用项目,详见正文计算"/>')
-        else:
-            lines[i] = (f'<drawing id="repair-{next_id}" type="civil" title="{real_title}" '
-                        f'description="根据正文孤立注行补齐图纸声明；具体工程参数沿用正文已确立值。"/>')
+        lines[i] = (f'<drawing id="repair-{next_id}" type="civil" title="{real_title}" '
+                    f'description="根据正文孤立注行补齐图纸声明；具体工程参数沿用正文已确立值。"/>')
         next_id += 1
+    for i in drop_idx:
+        # 旧版本只 add 索引却没有清行，"重复注行删除/孤立注行转标签"的后半句从未生效
+        lines[i] = ""
     if drop_idx or converted:
         txt = "\n".join(lines)
 
@@ -214,9 +358,10 @@ def _repair_civil_figure_declarations(txt: str) -> str:
         real = manifest_titles.get(f"{kind_char}{num}")
         return f"{kind_char}{num} {real}" if real else f"{kind_char}{num} 土木工程{'示意图' if kind_char == '图' else '计算表'}"
     missing_figs = [(num, _title_for("图", num)) for num in sorted(ref_figs) if num not in declared]
-    missing_tables = [(num, _title_for("表", num)) for num in sorted(ref_tables) if num not in declared_tables]
-    if not missing_figs and not missing_tables:
-        return txt
+    # 表不再补声明：正文引用了但没有任何 <table>，等于该表所需数据在正文里根本不存在，
+    # 补出来的只能是"详见正文计算"式空壳。这些表号转成"放弃"，正文引用随后改写。
+    dropped_tables |= {num for num in sorted(ref_tables)
+                       if num not in declared_tables and not _table_exists(num)}
     # 标签必须插在对应正文引用之前，不能统一追加到文末；否则 registry 会把它归到末章。
     inserts = []
     for num, title in missing_figs:
@@ -224,13 +369,14 @@ def _repair_civil_figure_declarations(txt: str) -> str:
         pos = _first_ref_pos("图", num)
         if pos is not None: inserts.append((pos, tag))
         next_id += 1
-    for num, title in missing_tables:
-        tag = f'<table id="repair-{next_id}" title="{title}" header="项目,数值" rows="正文已引用项目,详见正文计算"/>\n'
-        pos = _first_ref_pos("表", num)
-        if pos is not None: inserts.append((pos, tag))
-        next_id += 1
     for pos, tag in sorted(inserts, reverse=True):
         txt = txt[:pos] + tag + txt[pos:]
+    if dropped_tables:
+        # 先删自报行再改正文引用：顺序反了会把清单行当正文引用改写成"正文 标题"
+        txt = _drop_manifest_lines(txt, dropped_tables)
+        txt = _rewrite_table_refs(txt, dropped_tables)
+        print(f"  [土木修复] 正文无数据可支撑，不补表 {sorted(dropped_tables)}："
+              f"已删表注行/正文引用/自报清单行")
     return txt
 
 _CIVIL_CANON_REFS = [
@@ -321,6 +467,26 @@ def run_generation(tid, profile, ptype, cover):
     def progress(msg, pct): update_task(tid, message=msg, progress=int(pct))
     quote = {}  # 渲染子进程回报的生图额度告警（要并进 audit_json）
 
+    def delivered_text(gate_obj, docx_path, fallback):
+        """交付 txt 的唯一真相源：docx 实际排版用的那份文本(core 落的 .rendered.txt)。
+
+        闸门返回的 txt_path 正常就是这份文本的副本；但"闸门跑过"不等于"渲染成功"
+        ——超时或子进程失败时它只是修复草稿，可能还带 {FIG:}/{TAB:} 占位符。
+        直接下发就成了"txt 是草稿、docx 是成品"的不同源交付，故优先读 docx 旁的
+        .rendered.txt，读不到才退回闸门修复稿，最后才是本轮生成稿。
+        """
+        for cand in (str(docx_path) + ".rendered.txt",
+                     str((gate_obj or {}).get("txt_path") or "")):
+            try:
+                if cand and os.path.isfile(cand):
+                    with open(cand, encoding="utf-8") as f:
+                        txt_cand = f.read()
+                    if txt_cand.strip():
+                        return txt_cand
+            except OSError:
+                continue
+        return (gate_obj or {}).get("txt") or fallback
+
     def render_in_subprocess(txt_file, docx_file, paper_type, cover_info, drawing_folder, cb):
         """渲染仍走独立子进程：3.8G 小机上渲染峰值不能留在生成进程里。
 
@@ -386,13 +552,15 @@ def run_generation(tid, profile, ptype, cover):
         audit.setdefault("checked", {})
         if quote.get("image_quota_exhausted"):
             audit["image_quota_exhausted"] = quote["image_quota_exhausted"]
-        # 交付的 txt 必须与 docx 同源：闸门把修复结果写在 docx 旁，通过后回写正本
+        # 交付的 txt 必须与 docx 同源：以 docx 实际排版用的文本(.rendered.txt)为准，
+        # 回写正本 00_完整论文.txt。闸门修复稿只作兜底(见 delivered_text)。
         if gate.get("passed"):
             try:
-                fixed = Path(gate.get("txt_path") or "")
-                if fixed.is_file():
-                    txt = fixed.read_text(encoding="utf-8")
-                    txtpath.write_text(txt, encoding="utf-8")
+                txt = delivered_text(gate, docx, txt)
+                txtpath.write_text(txt, encoding="utf-8")
+                # 同源自检：成品 txt 不该再有图表占位符，有就说明 docx 与 txt 不是同一版
+                if "{FIG:" in txt or "{TAB:" in txt:
+                    print("[WARN] 交付 txt 仍含图表占位符，与 docx 可能不同源")
             except OSError as exc:
                 print(f"[WARN] 修复后正文回写失败: {exc}")
         if ptype == "法学":
