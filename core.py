@@ -2881,6 +2881,14 @@ def generate_diagram_image(drawing: dict, save_dir: str) -> Optional[str]:
             top_label, mid_label, bot_label = "部件A", "部件B", "总成/装配体"
         elif "布局" in typ_norm:
             top_label, mid_label, bot_label = "上游模块", "核心模块", "下游模块"
+        elif "配筋" in typ_norm or "柱" in typ_norm or "梁" in typ_norm:
+            # 2026-12-14 实测：配筋图落到通用 structure 模板后被标成
+            # "输入/驱动 / 输出/接口" —— 那是机械装配的措辞，用在梁柱配筋图上不专业。
+            top_label, mid_label, bot_label = "上部结构构件", "梁柱节点核心区", "下部支承构件"
+        elif "平面" in typ_norm:
+            top_label, mid_label, bot_label = "上部功能分区", "主要使用空间", "下部辅助空间"
+        elif "基础" in typ_norm:
+            top_label, mid_label, bot_label = "基础上部", "基础主体", "持力层"
 
         layer_boxes = [
             ((390, 255, 1010, 345), top_label, (242, 247, 250)),
@@ -2892,9 +2900,15 @@ def generate_diagram_image(drawing: dict, save_dir: str) -> Optional[str]:
             draw.text((rect[0] + 28, rect[1] + 28), label, fill=(20, 20, 20), font=box_font)
 
         # 左侧支撑/输入，右侧输出/接口，用线连接三层结构
+        # 2026-12-14：结构/土木类图纸用"输入/驱动、输出/接口"是机械装配措辞，
+        # 按图纸类型换成结构语境的措辞。
+        if any(k in typ_norm for k in ("配筋", "柱", "梁", "平面", "基础", "剖面")):
+            left_label, right_label = "上部构件", "下部构件"
+        else:
+            left_label, right_label = "输入/驱动", "输出/接口"
         side_blocks = [
-            ((110, 388, 280, 472), "输入/驱动"),
-            ((1120, 388, 1290, 472), "输出/接口"),
+            ((110, 388, 280, 472), left_label),
+            ((1120, 388, 1290, 472), right_label),
         ]
         for rect, label in side_blocks:
             draw.rounded_rectangle(rect, radius=14, outline=(43, 104, 168), width=4, fill=(236, 244, 255))
@@ -2906,12 +2920,19 @@ def generate_diagram_image(drawing: dict, save_dir: str) -> Optional[str]:
         _draw_arrow(draw, (700, 510), (700, 555), (43, 104, 168), width=4)
 
         # 结构说明与参数显式标注
+        # 参数条与底部说明文字不能重叠：说明文字固定在 y=760，参数条最多 4 条，
+        # 从 700 起每条 34 高 → 最后一条底边到 700+4*34=836，会压住说明文字。
+        # 2026-12-14 实测："框架梁柱配筋图"的参数条盖住了"结构示意图"字样。
+        _param_cap = "结构/剖面示意图"
+        _cap_y = 760
         if numeric_annotations:
-            for i, ann in enumerate(numeric_annotations[:4]):
-                y = 700 + i * 34
-                draw.rounded_rectangle((90, y, 380, y + 28), radius=8, fill=(236, 244, 255), outline=(43, 104, 168), width=2)
-                draw.text((104, y + 4), f"参数 {i+1}：{ann[:24]}", fill=(35, 72, 120), font=mini_font)
-        draw.text((90, 760), "结构/剖面示意图", fill=(90, 90, 90), font=small_font)
+            _n_ann = min(len(numeric_annotations), 4)
+            for i, ann in enumerate(numeric_annotations[:_n_ann]):
+                y = 690 + i * 32
+                draw.rounded_rectangle((90, y, 380, y + 26), radius=8, fill=(236, 244, 255), outline=(43, 104, 168), width=2)
+                draw.text((104, y + 3), f"参数 {i+1}：{ann[:24]}", fill=(35, 72, 120), font=mini_font)
+            _cap_y = max(_cap_y, 690 + _n_ann * 32 + 10)
+        draw.text((90, _cap_y), _param_cap, fill=(90, 90, 90), font=small_font)
 
     key = drawing.get("seq") or drawing.get("id") or uuid.uuid4().hex[:8]
     filename = f"drawing_{key}.png"
@@ -3824,7 +3845,9 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
                     # 落 Heading 样式: 审计/Word 导航靠它识别章节(此前全文 Normal,
                     # 审计 chapters 恒 0)。字体/字号/对齐仍走下面的直接格式, 不被样式覆盖。
                     # 只给"第N章"挂 Heading 1: 摘要/关键词/参考文献也挂会把章数虚增(9≠6)。
-                    if re.match(r'^第[一二三四五六七八九十\d]+章\s+\S', line):
+                    # 判定口径必须与上面的 is_level1 一致 —— 否则"第2章建筑设计"(无空格)
+                    # 会进入本分支却不挂 Heading 1, 审计只能退回文本兜底。
+                    if re.match(r'^第[一二三四五六七八九十\d]+章\s*\S', line):
                         p.style = doc.styles['Heading 1']
                     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                     p.paragraph_format.space_before = Pt(12)
