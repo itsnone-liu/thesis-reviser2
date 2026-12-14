@@ -3772,21 +3772,25 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
             # 原判据只要标题子串出现就跳，会被正文分析句误伤 —— 例如修复轮插入的
             # "由图4-2可见，江南水乡元素女装系列总图汇总了…"，标题被包在句子里，
             # 结果真图注被跳过，docx 里 7 张图只剩 3 条图注(审计报"图注3个vs图片7张")。
+            # 判据改为"编号相同" —— 比匹配标题文字稳。
+            # 2026-12-14 两轮实测的教训：
+            #   只按"标题子串"判 → 修复轮插入的分析句("由图4-2可见，…总图汇总了…")
+            #     含标题子串，把真图注跳掉 → 7图3注；
+            #   只按"标题完全一致"判 → 正文图注与标签 title 措辞略有差异时
+            #     (正文"标准层结构平面布置图" vs 标签"结构平面布置图") 重复插图注
+            #     → 6图9注。
+            # 图上要显示的编号是 _num，只要正文里已有一条同编号的图注行，就说明
+            # 图注已存在，渲染端不必再插一条。
             _skip_title = False
             if _prev_text_tail:
-                _tit = re.sub(r"\s+", "", str(ct.get("title", "")))
+                _want = re.sub(r"\s+", "", str(_num))
                 for _ln in _prev_text_tail[-3:]:
                     _lns = re.sub(r"\s+", "", _ln)
-                    # 该行必须是"图注形态": 图N-M 开头
-                    _is_caption_line = bool(re.match(r"^图\s*\d{1,2}(?:[-–]\d{1,2})?\s*\S", _lns))
-                    if not _is_caption_line:
+                    m_cap = re.match(r"^图\s*(\d{1,2}(?:[-–]\d{1,2})?)\s*\S", _lns)
+                    if not m_cap:
                         continue
-                    # 图注行的标题部分与标签标题一致(去掉编号后比对)
-                    _cap_body = re.sub(r"^图\s*\d{1,2}(?:[-–]\d{1,2})?\s*", "", _lns)
-                    _tit_body = re.sub(r"^图\s*\d{1,2}(?:[-–]\d{1,2})?\s*", "", _tit)
-                    if (_tit and _tit in _lns) or (_tit_body and _cap_body
-                                                   and (_tit_body == _cap_body
-                                                        or _tit_body[:8] == _cap_body[:8])):
+                    _have = m_cap.group(1).replace("–", "-")
+                    if _have == _want:
                         _skip_title = True
                         break
             _prev_text_tail = []
