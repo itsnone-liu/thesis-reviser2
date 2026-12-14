@@ -237,6 +237,25 @@ def _audit_once(txt, work_txt, docx_path, ptype, cover, update, render_fn, r, ma
                                 else _declared_labels(txt))
     except Exception as e:
         return _synthetic_audit(docx_path, ptype, f"审计失败: {e}"), None, rendered
+    # 生图额度告警必须并进审计结果。
+    # 2026-12-14 实测：AIHubMix 余额不足(403 insufficient_user_quota)时，图纸会
+    # 自动兜底成本地确定性图 —— 系统行为正确，但 quality_gate 这里是自己重跑
+    # audit_docx_only，把 render_task 里追加的"额度已满"警告丢掉了，
+    # 用户拿到的是降级图纸却看不到任何提示。这里补回来。
+    try:
+        from core import image_quota_warning
+        _meta = str(docx_path) + ".render_meta.json"
+        if os.path.exists(_meta):
+            with open(_meta, encoding="utf-8") as f:
+                _dd = (json.load(f) or {}).get("drawings_dir") or ""
+            _info = image_quota_warning(_dd) if _dd else None
+            if _info:
+                audit.setdefault("problems", []).append(
+                    "⚠️ 生图额度已满（%s｜%s）：图纸已用本地确定性图兜底，"
+                    "充值后重跑可换回 API 图" % (_info.get("reason", "")[:60], _info.get("time", "")))
+                audit["image_quota_exhausted"] = _info
+    except Exception:
+        pass
     return audit, _read_receipt(docx_path), rendered
 
 
