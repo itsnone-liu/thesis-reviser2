@@ -58,6 +58,8 @@ DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 IMAGE_API_KEY = os.getenv("IMAGE_API_KEY", "")
 IMAGE_API_URL = os.getenv("IMAGE_API_URL", "https://aihubmix.com/v1/images/generations")
 IMAGE_MODEL = "gpt-image-2"
+# 生图额度标记的有效期：充值后重跑能立即恢复，不被旧标记永久拦住。
+IMAGE_QUOTA_TTL_SEC = 600
 COLORS = ["#5B9BD5", "#ED7D31", "#A5A5A5", "#FFC000", "#4472C4", "#70AD47", "#264478"]
 
 # ==================== 章节配置 ====================
@@ -2027,72 +2029,59 @@ CRITICAL STYLE RULES:
     return prompt
 
 def generate_single_image(drawing: dict, save_dir: str, max_retries: int = 3) -> Optional[str]:
-    """生成单张图纸：按 classify_drawing_backend 路由。
-    - civil   土木/建筑 → 本地确定性工程图（服务器3.8G小机实测最稳）
-    - mech    机械     → GPT工程图API（2026-09-09用户拍板），失败/额度满→本地兜底
-    - effect  效果图   → GPT效果图API，失败/额度满→本地兜底
-    - diagram 设计图示 → AIHubMix GPT图示API（失败/额度满→本地兜底）
-    返回本地路径；额度耗尽会在 save_dir 打标记(.image_quota_exhausted)供上层告警。
-    """
-    img_type = drawing.get("type", "设计图")
-    title = drawing.get("title", "设计图")
-    description = drawing.get("description", "")
-    backend = classify_drawing_backend(drawing)
+    """生成单张图纸 —— 一律走 API，禁止本地/SVG 兜底。
 
-    if backend == "civil":
-        # 土木/建筑继续使用本地确定性工程图，避免汤圆小内存峰值。
-        try:
-            local_path = generate_diagram_image(drawing, save_dir)
-            if local_path and os.path.exists(local_path) and not _is_blank_image(local_path):
-                return local_path
-        except Exception as exc:
-            print(f"本地工程图后端失败: {exc}")
+    2026-12-14 用户明确拍板：
+      "流程上土木、机械、设计必须用API出图……如果费用不够就空着也不能用SVG"
+
+    因此本函数不再有任何本地出图分支：
+      - civil/mech/diagram/effect 全部走 AIHubMix gpt-image-2
+      - 额度不足 / 调用失败 / 产出空白图 → 返回 None，由渲染层留占位（"空着"）
+      - 绝不用 generate_diagram_image(PIL 模板图) 或 mechanical_cad(SVG)
+        冒充成稿图纸
+
+    返回本地图片路径；失败返回 None（并可能写 .image_quota_exhausted 供告警）。
+    """
+    title = drawing.get("title", "设计图")
+    backend = classify_drawing_backend(drawing)
+    # 目录必须先建：改成"只走 API"后，原来由本地出图顺手 makedirs 的副作用没了，
+    # 直接调用（不经 generate_all_images）时保存会报 No such file or directory。
+    os.makedirs(save_dir, exist_ok=True)
+
+    # 额度标记带 TTL：充值后重跑应立即恢复，不能被上一次的旧标记永久拦住。
+    _q = _image_quota_marked(save_dir, ttl_sec=IMAGE_QUOTA_TTL_SEC)
+    if _q:
+        print(f"  [⚠️ {_image_warning_label(_q)}] 跳过生图，该图留空: {title}")
         return None
 
-    # mech / diagram / effect → AIHubMix GPT 生图（用户要求机械和设计均使用API）
-    if _image_quota_marked(save_dir):
-        info = _image_quota_marked(save_dir)
-        print(f"  [⚠️ {_image_warning_label(info)}] 跳过AIHubMix，直接本地兜底: {title}")
+    if backend == "civil":
+        tag, prompt_text = "GPT土木工程图", _build_design_diagram_prompt(drawing)
+    elif backend == "mech":
+        tag, prompt_text = "GPT机械工程图", _build_design_diagram_prompt(drawing)
+    elif backend == "diagram":
+        tag, prompt_text = "GPT设计图示", _build_design_diagram_prompt(drawing)
     else:
-        if backend in ("mech", "diagram"):
-            prompt_text = _build_design_diagram_prompt(drawing)
-            tag = "GPT工程图" if backend == "mech" else "GPT设计图"
-            print(f"  [{tag}] 正在生成: {title}")
-        else:
-            prompt_text = _build_design_image_prompt(drawing)
-            print(f"  [GPT效果图] 正在生成: {title}")
-        img_path = _call_image_api(prompt_text, drawing, save_dir, max_retries)
+        tag, prompt_text = "GPT效果图", _build_design_image_prompt(drawing)
+
+    print(f"  [{tag}] 正在生成: {title}")
+    img_path = _call_image_api(prompt_text, drawing, save_dir, max_retries)
+    if img_path and _is_blank_image(img_path):
+        try:
+            os.remove(img_path)
+        except OSError:
+            pass
+        retry_prompt = _strengthen_image_prompt(prompt_text, drawing)
+        img_path = _call_image_api(retry_prompt, drawing, save_dir, max_retries)
         if img_path and _is_blank_image(img_path):
             try:
                 os.remove(img_path)
-            except Exception:
+            except OSError:
                 pass
-            retry_prompt = _strengthen_image_prompt(prompt_text, drawing)
-            img_path = _call_image_api(retry_prompt, drawing, save_dir, max_retries)
-            if img_path and _is_blank_image(img_path):
-                try:
-                    os.remove(img_path)
-                except Exception:
-                    pass
-                img_path = None
-        if img_path:
-            return img_path
-        # GPT失败（额度满时 _call_image_api 已打标记）：本地确定性兜底，绝不留空白
-        try:
-            local_path = generate_diagram_image(drawing, save_dir)
-            if local_path and os.path.exists(local_path) and not _is_blank_image(local_path):
-                print(f"  [本地兜底] GPT生图未成功，已用确定性工程图: {title}")
-                return local_path
-        except Exception as exc:
-            print(f"本地兜底图失败: {exc}")
-        return None
-    # 额度已满分支的兜底
-    try:
-        local_path = generate_diagram_image(drawing, save_dir)
-        if local_path and os.path.exists(local_path) and not _is_blank_image(local_path):
-            return local_path
-    except Exception as exc:
-        print(f"本地兜底图失败: {exc}")
+            img_path = None
+    if img_path:
+        return img_path
+    # 关键：这里不再回落本地图。宁可空着，也不用 PIL/SVG 图冒充 API 图。
+    print(f"  [留空] API 未产出有效图，按规则不使用本地/SVG 兜底: {title}")
     return None
 
 
@@ -2101,13 +2090,28 @@ def generate_single_image(drawing: dict, save_dir: str, max_retries: int = 3) ->
 def _image_quota_marker_path(save_dir: str) -> str:
     return os.path.join(save_dir, ".image_quota_exhausted")
 
-def _image_quota_marked(save_dir: str) -> Optional[dict]:
-    """额度耗尽标记存在则返回 {'reason':..., 'time':...}，否则 None。"""
+def _image_quota_marked(save_dir: str, ttl_sec: Optional[int] = None) -> Optional[dict]:
+    """额度耗尽标记存在则返回 {'reason':..., 'time':...}，否则 None。
+
+    ttl_sec: 只把"最近 ttl_sec 秒内"的标记视为有效。充值后重跑时，
+    旧标记不应继续拦住生图（2026-12-14 实测：余额充值后目录里残留的
+    .image_quota_exhausted 会让整篇图纸继续留空）。
+    ttl_sec=None 表示不设时效（告警展示用，历史失败也照报）。
+    """
     try:
         with open(_image_quota_marker_path(save_dir), encoding="utf-8") as f:
-            return json.load(f)
+            info = json.load(f)
     except Exception:
         return None
+    if ttl_sec is not None:
+        import time as _t
+        try:
+            ts = _t.mktime(_t.strptime(str(info.get("time", "")), "%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            return None
+        if (_t.time() - ts) > ttl_sec:
+            return None
+    return info
 
 def image_quota_warning(save_dir: str) -> Optional[dict]:
     """公开接口：渲染层/审计层用它读额度告警（不存在返回None）。"""
@@ -2213,7 +2217,7 @@ def _call_image_api(prompt_text: str, drawing: dict, save_dir: str, max_retries:
     if not IMAGE_API_KEY:
         raise RuntimeError("IMAGE_API_KEY is not set")
     # 额度已满快速跳过：本任务此前已判定额度耗尽(标记文件)，不再耗退避时间
-    if _image_quota_marked(save_dir):
+    if _image_quota_marked(save_dir, ttl_sec=IMAGE_QUOTA_TTL_SEC):
         return None
     headers = {
         "Authorization": f"Bearer {IMAGE_API_KEY}",
@@ -2262,7 +2266,7 @@ def _call_image_api(prompt_text: str, drawing: dict, save_dir: str, max_retries:
                     pass
                 print(f"  图片API失败(尝试{attempt+1}): {resp.status_code} {body}")
                 low = body.lower()
-                # 额度/余额/鉴权类失败：重试无意义，立即标记并放弃（上层走本地兜底+告警）
+                # 额度/余额/鉴权类失败：重试无意义，立即标记并放弃（上层让该图留空+告警）
                 if resp.status_code in (401, 402) or any(
                         k in low for k in ("余额", "额度", "balance", "insufficient", "quota", "exceeded limit")):
                     _mark_image_quota(save_dir, f"生图API {resp.status_code} {body}".strip())
@@ -2296,8 +2300,9 @@ def _call_image_api(prompt_text: str, drawing: dict, save_dir: str, max_retries:
 
 
 def classify_drawing_backend(drawing: dict) -> str:
-    """按图纸类型分类：civil=土木/建筑走本地确定性；mech=机械走GPT工程图(本地兜底)；
-    effect=真实效果图走GPT；diagram=设计/通用图示走本地图示。"""
+    """按图纸类型分类（仅决定 prompt 风格，2026-12-14 起全部走 API 出图）：
+    civil=土木/建筑；mech=机械；effect=真实效果图；diagram=设计/通用图示。
+    已无任何本地出图分支 —— 额度不足时留空，不用 PIL/SVG 图冒充。"""
     text = " ".join([
         str(drawing.get("type", "")),
         str(drawing.get("title", "")),
