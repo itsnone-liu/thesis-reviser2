@@ -376,8 +376,13 @@ def audit_docx_only(path, ptype, declared=None):
         empty = sum(1 for c in cells if not (c or "").strip())
         rate = (100.0 * empty / len(cells)) if cells else 0.0
         title = ((tbl[0][0] if tbl[0] else "") or f"表{ti+1}")[:14]
-        if nrows <= 2 and ncols >= 2:
-            res["problems"].append(f"表格疑似截断{title}(仅{nrows}行×{ncols}列)")
+        # 只有"行少 **且** 有空洞"才算截断。
+        # 2026-12-14 实测误报：管理论文"指标/薪酬福利/职业发展/管理风格/组织氛围/工作压力"
+        # + 一行"标准化影响系数 0.38…0.19" —— 2 行 × 6 列、单元格全满，
+        # 是标准的"单指标×多维度"对照表，合法的。原判据只看行数≤2 就报截断，
+        # 把这种正常表判成 ⚠️ → 闸门 passed=false 拒绝交付。
+        if nrows <= 2 and ncols >= 2 and (rate > 20 or empty > 0):
+            res["problems"].append(f"表格疑似截断{title}(仅{nrows}行×{ncols}列,空缺{rate:.0f}%)")
         elif nrows >= 3 and rate > 30:
             res["problems"].append(f"表格空占位率过高{title}({rate:.0f}%>30%)")
 
