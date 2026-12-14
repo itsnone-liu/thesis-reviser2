@@ -138,6 +138,22 @@ def _pct_check(tbl, warn_prefix):
             if body and yearish >= len(body) * 0.5:
                 return None
         col = pct_idx[0]
+        # 混合语义列豁免：列名同时含"占比/构成"与"数值/金额/成本/倍率"，或列内出现
+        # 非百分比单位(元/倍/天/人/个/m/次)时，这一列不是纯构成比，求和到 100% 无意义。
+        # 2026-12-14 实测：设计论文列名"占比或数值"，列内混着 18%/54%/28%/85元/3.5至4.5倍，
+        # 被当构成比校验 → 误报"合计348.5%"。
+        _hdr = (eff[col] or "")
+        _col_vals = [(row[col] if col < len(row) else "") or "" for row in body]
+        _mixed_header = bool(re.search(r"数值|金额|成本|倍率|价格|费用", _hdr)) and not re.fullmatch(
+            r"[^\d]*(?:占比|构成|比重|份额)[^\d]*", _hdr)
+        # 判"这一列是不是纯比率"：纯比率 = 纯数字(可带%)。带单位(元/倍/天/人/米/次)、
+        # 带区间(3.5至4.5)、带文字的都不是比率。
+        # 注意不能用"缺 % 号"当判据 —— 真实构成比表常把单位写在表头，数值本身不带 %。
+        _filled = [v.strip() for v in _col_vals if v.strip()]
+        _pure_ratio = [v for v in _filled if re.fullmatch(r"[-+]?\d+(?:\.\d+)?%?", v)]
+        _impure = len(_filled) - len(_pure_ratio)
+        if _mixed_header or (_filled and _impure >= max(1, len(_filled) * 0.3)):
+            continue
         vals = []
         for row in body:
             if col < len(row):

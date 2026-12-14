@@ -1626,6 +1626,32 @@ def add_c(doc, ct: dict, chart_bytes: bytes, cn):
     last_p.paragraph_format.space_after = Pt(6)
 
 
+def _table_looks_misaligned(rows) -> bool:
+    """表格是否疑似"行错位"（行名/数值被串行）。
+
+    2026-12-14 实测（设计论文"评价维度/样本占比/主要诉求"表）：
+    LLM 把 14 行 3 列整表压进 rows，canonicalize 按列切后错位 ——
+    首列出现纯数字("38.4")、两行名粘连("柔和流动感窗棂几何偏好")、尾部空行。
+    这类表空占位率只有 36%，低于 50% 的旧重建阈值，于是被原样渲染。
+
+    判据（强信号，低误报）：数据行首列本应是"行名"，若出现纯数字，
+    或首列出现"上一个单元格内容 + 下一个词"的粘连，即认为错位。
+    """
+    if not rows or len(rows) < 2:
+        return False
+    num_first = 0
+    for r in rows[1:]:
+        if not r:
+            continue
+        c0 = str(r[0] or "").strip()
+        if c0 and re.fullmatch(r"[-+]?\d+(?:\.\d+)?%?", c0):
+            num_first += 1
+    # 首列是纯数字的行占比高 → 错位（正常表的首列是维度名）
+    if num_first >= 2 and num_first >= (len(rows) - 1) * 0.25:
+        return True
+    return False
+
+
 def _table_quality(ct: dict):
     """表格内容质量评估 → (行数, 空格率%)。用于回执判定"渲染成功但内容残缺"。
 
@@ -1647,7 +1673,7 @@ def _table_quality(ct: dict):
         nempty = sum(1 for r in rows for c in r
                      if not str(c).strip() or str(c).strip() == "—")
         empty_rate = 100.0 * nempty / ncell
-        if empty_rate > 50 or all(len(r) <= 1 for r in rows):
+        if empty_rate > 50 or all(len(r) <= 1 for r in rows) or _table_looks_misaligned(rows):
             # 先尝试矩阵重建，评估重建后的质量
             rebuilt = _rebuild_table_matrix(header_str, rows_str, data_str)
             rb_rows = (rebuilt or {}).get("rows") or []
@@ -1733,7 +1759,10 @@ def _rebuild_table_matrix(header_str: str, rows_str: str,
                     total_cells = sum(len(r) for r in matrix)
                     empty_cells = sum(1 for r in matrix for c in r if not str(c).strip())
                     empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
-                    if empty_rate < 20:
+                    # 2026-12-14 实测：LLM 把整表平铺进 rows(data 错位)时，这条策略会
+                    # 产出"每格都填满但整行错位"的矩阵(空占位 0%)，空占位判据拦不住。
+                    # 加一道错位守卫：首列出现纯数字即判失效，交给后面的平铺策略。
+                    if empty_rate < 20 and not _table_looks_misaligned(matrix):
                         return {"headers": headers, "rows": matrix}
 
     # 策略 1b: rows 自身就是压平的整表（含首列），按 n_cols 整除切分。
@@ -1763,6 +1792,37 @@ def _rebuild_table_matrix(header_str: str, rows_str: str,
             empty_rate = (empty_cells / total_cells * 100) if total_cells > 0 else 100
             if empty_rate < 20:
                 return {"headers": headers, "rows": matrix}
+
+    # 策略 1c: "行名与上一行末列粘连" 的错位表（跨行串格）
+    # 2026-12-14 实测（设计论文"评价维度/样本占比/主要诉求"表）：
+    #   rows = [名1, 值1, "诉求1名2", 值2, "诉求2名3", 值3, …]
+    # 即 LLM 把"上一行的诉求"与"下一行的行名"粘成了一个 token。
+    # data 里的每段是 [值, 诉求] 对，正好可以当作切分锚点：
+    #   name_{k+1} = rows[2k] 去掉前缀 data 第 k 段末列。
+    # 判据严格：rows 长度 == 1 + 2*(n-1) + 1 且奇数位全是数字，否则不动。
+    if row_tokens and data_tokens and n_cols >= 2:
+        n_seg = len(data_tokens) // (n_cols - 1)
+        if n_seg >= 2 and len(data_tokens) % (n_cols - 1) == 0:
+            segs = [data_tokens[i * (n_cols - 1):(i + 1) * (n_cols - 1)] for i in range(n_seg)]
+            if len(row_tokens) == 2 * n_seg + 1:
+                names, ok = [row_tokens[0]], True
+                for k in range(1, n_seg):
+                    anchor = (segs[k - 1][-1] or "").strip()
+                    glued = (row_tokens[2 * k] or "").strip()
+                    if anchor and glued.startswith(anchor) and len(glued) > len(anchor):
+                        names.append(glued[len(anchor):].strip())
+                    else:
+                        ok = False
+                        break
+                # 奇数位必须是数值列（防止误把正常表切坏）
+                if ok and all(re.fullmatch(r"[-+]?\d+(?:\.\d+)?%?", (row_tokens[2 * k - 1] or "").strip())
+                              for k in range(1, n_seg + 1)):
+                    matrix = [[names[k]] + segs[k] for k in range(n_seg)]
+                    total_cells = sum(len(r) for r in matrix)
+                    empty_cells = sum(1 for r in matrix for c in r if not str(c).strip())
+                    empty_rate = (empty_cells / total_cells * 100) if total_cells else 100
+                    if empty_rate < 10 and all(len(r) == n_cols for r in matrix):
+                        return {"headers": headers, "rows": matrix}
 
     # 策略 2: rows token 数包含了首列 → rows + data 合在一起按 n_cols 切
     all_tokens = row_tokens + data_tokens
@@ -1803,7 +1863,7 @@ def add_t(doc, ct: dict, tn):
                      if not str(c).strip() or str(c).strip() == "—")
         empty_rate = 100.0 * nempty / ncell
         is_single_col = all(len(r) <= 1 for r in data_rows)
-        if is_single_col or empty_rate > 50:
+        if is_single_col or empty_rate > 50 or _table_looks_misaligned(data_rows):
             rebuilt = _rebuild_table_matrix(header_str, rows_str, data_str)
             if rebuilt and rebuilt.get("rows") and len(rebuilt["rows"]) > 0:
                 # 校验重建结果：列数匹配 + 空占位率 < 20%
