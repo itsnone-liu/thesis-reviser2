@@ -3703,13 +3703,25 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
             _num = _lab if _registry.get("scheme") == "chapter" and _lab else dn
             receipt["drawings"]["total"] += 1
             # 0908修复: 正文紧邻处(前一个text part末尾3行)已有同款图注 → 不再插title(防图注×2)
+            # 2026-12-14 加固: 只有"该行本身是图注"(以 图N-M 开头且带标题)才算已存在。
+            # 原判据只要标题子串出现就跳，会被正文分析句误伤 —— 例如修复轮插入的
+            # "由图4-2可见，江南水乡元素女装系列总图汇总了…"，标题被包在句子里，
+            # 结果真图注被跳过，docx 里 7 张图只剩 3 条图注(审计报"图注3个vs图片7张")。
             _skip_title = False
             if _prev_text_tail:
                 _tit = re.sub(r"\s+", "", str(ct.get("title", "")))
                 for _ln in _prev_text_tail[-3:]:
                     _lns = re.sub(r"\s+", "", _ln)
-                    if _tit and (_tit in _lns or
-                                 re.match(r"^图\d{1,2}(-\d{1,2})?\b", _lns) and _lns[:6] == _tit[:6]):
+                    # 该行必须是"图注形态": 图N-M 开头
+                    _is_caption_line = bool(re.match(r"^图\s*\d{1,2}(?:[-–]\d{1,2})?\s*\S", _lns))
+                    if not _is_caption_line:
+                        continue
+                    # 图注行的标题部分与标签标题一致(去掉编号后比对)
+                    _cap_body = re.sub(r"^图\s*\d{1,2}(?:[-–]\d{1,2})?\s*", "", _lns)
+                    _tit_body = re.sub(r"^图\s*\d{1,2}(?:[-–]\d{1,2})?\s*", "", _tit)
+                    if (_tit and _tit in _lns) or (_tit_body and _cap_body
+                                                   and (_tit_body == _cap_body
+                                                        or _tit_body[:8] == _cap_body[:8])):
                         _skip_title = True
                         break
             _prev_text_tail = []

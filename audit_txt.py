@@ -44,8 +44,12 @@ RE_HEADING = re.compile(r"^(?:第\s*\d+\s*章|\d+\.\d+(\.\d+)?\s)", re.M)
 RE_UNNUM_REF = re.compile(r"如图所示|如下图|如上图|见下图|见图|图[中示]|本图|该图|[，。；]下图|[，。；]上图")
 # 带编号指代归T8对账域,不算空承诺
 RE_NUMED_REF = re.compile(r"图\s?\d{1,2}[-–]\d{1,3}")
+# 图表引用占位符 {FIG:fig-2} / {TAB:tbl-3} —— 渲染前会被确定性替换成"图3-1"/"表4-2"，
+# 所以它本身就是合法锚点。2026-12-14 实测：土木正文写"节点构造详见{FIG:fig-2}，图中明确了…"，
+# 未把占位符当锚点 → T9 判"空承诺指代"硬错误 → 整篇渲染被阻断(render_task rc=1)。
+RE_PLACEHOLDER = re.compile(r"\{(?:FIG|TAB)\s*:[^}]*\}")
 RE_NOT_REF = re.compile(r"试图|意图|版图|宏图|蓝图|图纸|图形|地图书|图书|企图")
-RE_ANCHOR = re.compile(r"<(?:drawing|chart|table|graphic)\b|^图\s?\d{1,2}[-–]\d{1,3}\s+\S|^表\s?\d{1,2}[-–]\d{1,3}\s+\S|^[\u4e00-\u9fa5]{2,14}(?:示意图|布置图|剖面图|大样图|流程图|横道图)$", re.M)
+RE_ANCHOR = re.compile(r"<(?:drawing|chart|table|graphic)\b|\{(?:FIG|TAB)\s*:[^}]*\}|^图\s?\d{1,2}[-–]\d{1,3}\s+\S|^表\s?\d{1,2}[-–]\d{1,3}\s+\S|^[\u4e00-\u9fa5]{2,14}(?:示意图|布置图|剖面图|大样图|流程图|横道图)$", re.M)
 RE_SOFTEN = re.compile(r"(?:类似|参照|其他工程|其他项目|文献|规范中?|教材)[^。]{0,12}$")
 
 
