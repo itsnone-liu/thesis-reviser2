@@ -13,27 +13,51 @@ TYPE_DIR = {"土木": "土木", "机械": "机械", "经管": "管理", "设计"
 WORD_MIN = {"管理": 800, "机械": 800, "土木": 800, "设计": 900, "法学": 900}
 WORD_MIN_SPECIAL = 500  # 绪论/结论/总结/参考文献章
 CH_HEAD = re.compile(r"^(第[一二三四五六七八九十\d]+章)\s*(\S.{0,28})$")
+# 裸序号式章头 "2 建筑设计" —— 只在段落本身是标题样式时才认。
+# 2026-12-14 实测：土木正文里 LLM 会在"第2章建筑设计"下一行再写一行"2 建筑设计"
+# (重复标题)。若文本规则无条件认它，章节数被算成 8(真实 6)，还会把真章切成两半
+# → 报出"第2章建筑设字数过短(7<800)"这种根本不存在的章节。
 AR_CH_HEAD = re.compile(r"^(\d{1,2})(?:([^\d.\s].{0,40})|\s+([^\d].{0,40})|\.\s+([^\d].{0,40}))$")
+# "第N章标题"(章号后无空格) —— 真章节标题, 必须与带空格的一样被认出来。
+CH_HEAD_NOSPACE = re.compile(r"^第[一二三四五六七八九十\d]+章\s*\S")
+
 
 def is_chapter_head(text):
     s = text.strip()
     return bool(CH_HEAD.match(s) or AR_CH_HEAD.match(s))
 
+
+def is_chapter_head_strict(text):
+    """只认"第N章…"形态 —— 用于排除裸序号式重复标题行。"""
+    s = text.strip()
+    return bool(CH_HEAD.match(s) or CH_HEAD_NOSPACE.match(s))
+
+
 CH_HEAD.match  # noqa
 
 
 def _chapter_title_hit(para, text):
-    """章标题双判: 段落样式是 Heading 1, 或文本形如"第N章 X"/"N X"。
+    """章标题双判: 段落样式是 Heading 1, 或文本形如"第N章 X"。
 
     为什么双判: 新渲染器会给标题设 Heading 样式, 但历史产物/第三方 docx 全是
     Normal。只认样式 → 章节数恒 0, 字数检查一次都不执行; 只认文本 → 目录行
     (带 \\t 页码) 会被当成正文章节。两者互为兜底, 且都必须排除 \\t 行。
+
+    裸序号式("2 建筑设计")只在段落是 Heading 样式时才认 —— 见 AR_CH_HEAD 注释。
     """
     raw = text or ""
     s = raw.strip()
     if not s or "\t" in raw:
         return False
-    return (para is not None and para.style.name == "Heading 1") or is_chapter_head(s)
+    is_heading = para is not None and para.style.name == "Heading 1"
+    if is_heading:
+        return True
+    # 无样式兜底：只认"第N章…"形态。
+    # 裸序号式("2 建筑设计")**不认** —— 它既可能是子标题(2.1/2.2)的误配，也可能是
+    # LLM 在真章标题下重复写的标题行；两种情况都会把章节数算错。
+    # 代价：第三方 docx（无 Heading 样式）里"2 建筑设计"这种无"第"字的章头认不出，
+    # 但那种文档本来就无法可靠区分章与节，宁可少认也不要算错。
+    return is_chapter_head_strict(s)
 
 
 CAPT_RE = {"图": re.compile(r"^(图\s*(\d{1,2}))[  \u3000]*\S"), "表": re.compile(r"^(表\s*(\d{1,2}))[  \u3000]*\S")}

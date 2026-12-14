@@ -3748,7 +3748,11 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
                     need_page_break = False
 
                 is_toc_header = line == '目录'
-                is_level1 = bool(re.match(r'^第[一二三四五六七八九十\d]+章\s+\S', line)) or bool(
+                # 章标题：章号后有空格("第2章 建筑设计")或无空格("第2章建筑设计")都要认。
+                # 2026-12-14 实测：土木/机械的 LLM 经常写成无空格形态，原正则要求
+                # \s+ 认不出 → 该章不被设 Heading 1；审计退回文本兜底后又把下一行
+                # 重复的"2 建筑设计"当成独立章节 → 报出"第2章建筑设字数过短(7<800)"。
+                is_level1 = bool(re.match(r'^第[一二三四五六七八九十\d]+章\s*\S', line)) or bool(
                     re.match(r'^摘\s*要$|^关键词$|^参考文献$', line))
                 is_level2 = bool(re.match(r'^\d+\.\d+\s+', line)) and not bool(re.match(r'^\d+\.\d+\.\d+\s+', line))
                 is_level3 = bool(re.match(r'^\d+\.\d+\.\d+\s+', line))
@@ -3757,9 +3761,19 @@ def txt_to_docx_safe(txt_path: str, docx_path: str, update=None,
                 is_dotted_repeat = False
                 if pt_last_heading and re.match(r'^\d+\.\s+', line):
                     # pt_last_heading 是 '第X章 YYYY'，提取 YYYY 部分
-                    title_part = re.sub(r'^第[一二三四五六七八九十\d]+章\s+', '', pt_last_heading).strip()
+                    title_part = re.sub(r'^第[一二三四五六七八九十\d]+章\s*', '', pt_last_heading).strip()
                     dotted_text = re.sub(r'^\d+\.\s+', '', line).strip()
                     if title_part and dotted_text and title_part[:4] in dotted_text or dotted_text in title_part:
+                        is_dotted_repeat = True
+
+                # 【修复】检测裸序号重复标题行 —— "第2章建筑设计"下一行又写"2 建筑设计"。
+                # 2026-12-14 实测(土木)：这种重复行会被审计当成独立章节，章节数由 6 变 8，
+                # 并把真章切成两半 → 报出"第2章建筑设字数过短(7<800)"这种不存在的章节。
+                if pt_last_heading and re.match(r'^\d{1,2}\s+\S', line):
+                    _prev_title = re.sub(r'^第[一二三四五六七八九十\d]+章\s*', '', pt_last_heading).strip()
+                    _bare = re.sub(r'^\d{1,2}\s+', '', line).strip()
+                    if _prev_title and _bare and (_prev_title == _bare
+                                                  or _prev_title[:4] == _bare[:4]):
                         is_dotted_repeat = True
 
                 # 进入/退出目录区域
